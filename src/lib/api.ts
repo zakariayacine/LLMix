@@ -35,10 +35,61 @@ export interface Suggestion {
   notes: string[];
 }
 
+export type Channel = "stable" | "nightly";
+
+export interface Asset {
+  name: string;
+  size: number;
+  browser_download_url: string;
+  digest: string | null;
+}
+
+export interface BuildChoice {
+  tag: string;
+  published_at: string | null;
+  cuda: string;
+  llama: Asset;
+  cudart: Asset;
+  available_cuda: string[];
+  note: string | null;
+}
+
+export interface InstalledBuild {
+  tag: string;
+  cuda: string;
+  dir: string;
+  installed_at: number;
+  cudart_sha256: string | null;
+  cudart_files: string[];
+  version: string | null;
+  devices: string | null;
+}
+
+export interface EngineStatus {
+  root: string;
+  current: InstalledBuild | null;
+  previous: InstalledBuild | null;
+  cuda_ok: boolean;
+}
+
+export interface EngineProgress {
+  stage: "resolving" | "downloading" | "verifying" | "extracting" | "reusing" | "probing" | "done";
+  file: string | null;
+  done: number;
+  total: number;
+}
+
 export const api = {
   getHardware: () => invoke<HardwareInfo>("get_hardware"),
   suggestParams: (model?: ModelHint) => invoke<Suggestion>("suggest_params", { model }),
   getGpuUsage: () => invoke<GpuInfo[]>("get_gpu_usage"),
+
+  engineStatus: () => invoke<EngineStatus>("engine_status"),
+  engineCheck: (channel: Channel, cuda?: string) => invoke<BuildChoice>("engine_check", { channel, cuda }),
+  engineInstall: (channel: Channel, cuda?: string) =>
+    invoke<InstalledBuild>("engine_install", { channel, cuda }),
+  engineRollback: () => invoke<InstalledBuild>("engine_rollback"),
+  engineValidateArgs: (args: string) => invoke<string[]>("engine_validate_args", { args }),
 };
 
 export const gb = (mb: number) => (mb / 1024).toFixed(1) + " Go";

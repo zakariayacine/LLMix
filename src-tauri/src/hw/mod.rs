@@ -4,7 +4,7 @@
 mod detect;
 mod suggest;
 
-pub use detect::{detect, gpu_usage};
+pub use detect::{cuda_version, detect, gpu_usage};
 pub use suggest::{suggest, ModelHint, Suggestion};
 
 use serde::Serialize;
@@ -34,6 +34,8 @@ pub struct HardwareInfo {
     pub gpus: Vec<GpuInfo>,
     /// NVIDIA driver version, if NVML is available.
     pub driver_version: Option<String>,
+    /// Highest CUDA version supported by the driver, e.g. (13, 4).
+    pub cuda_driver_version: Option<(u32, u32)>,
     /// Why NVML could not be used (no NVIDIA driver, etc.).
     pub nvml_error: Option<String>,
 }

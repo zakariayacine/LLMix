@@ -176,6 +176,7 @@ mod tests {
                 })
                 .unwrap_or_default(),
             driver_version: None,
+            cuda_driver_version: None,
             nvml_error: None,
         }
     }

@@ -50,8 +50,14 @@ UI Tauri + tray ◄─ commandes/événements ─► process, logs, métriques (
 ### Modules Rust (`src-tauri/src`)
 - `hw/` : GPU/VRAM via NVML (`nvml-wrapper`), RAM + cœurs physiques via `sysinfo`, suggestions `-t/-ngl/-c`.
 - `engine/` : téléchargement GitHub Releases `ggml-org/llama.cpp` (asset `bin-win-cuda-*-x64` + `cudart`),
-  stockage `%LOCALAPPDATA%\LLMix\engine\<build>`, rollback version précédente, parsing `--help`
+  stockage `%LOCALAPPDATA%\com.llmix.app\engine\<tag>-cuda<ver>`, rollback version précédente, parsing `--help`
   pour valider les flags (flags inconnus → avertissement).
+  - Canal stable : la release `vX.Y.Z` ne contient que `nightly-tag.txt` → build `bNNNNN` pointé.
+    Canal nightly : dernier `bNNNNN` avec assets Windows CUDA.
+  - Variante CUDA : plus haute de même majeure que le pilote (compatibilité mineure), sinon majeure inférieure ;
+    forçable dans l'UI. Vérifiée après install par `--list-devices`.
+  - SHA-256 des assets vérifié ; URL limitées à `github.com/ggml-org/llama.cpp/releases/download/` ;
+    extraction protégée contre la traversée de chemin ; `cudart` réutilisé si son digest est identique.
 - `models/` : scan dossier, regroupement `*-00001-of-0000N.gguf`.
 - `profiles/` : 8 Go (commande de référence), 4 Go, perso ; tous paramètres + arguments libres.
 - `process/` : spawn/kill (job object Windows pour tuer l'enfant avec l'appli), logs live, healthcheck `/health`.

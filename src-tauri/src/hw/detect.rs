@@ -78,6 +78,20 @@ fn performance_core_count() -> Option<u32> {
     None
 }
 
+/// CUDA version supported by the installed driver (e.g. 13040 → (13, 4)).
+pub fn cuda_driver_version(nvml: &Nvml) -> Option<(u32, u32)> {
+    let v = nvml.sys_cuda_driver_version().ok()?;
+    Some((
+        nvml_wrapper::cuda_driver_version_major(v) as u32,
+        nvml_wrapper::cuda_driver_version_minor(v) as u32,
+    ))
+}
+
+/// CUDA driver version without a full hardware snapshot.
+pub fn cuda_version() -> Option<(u32, u32)> {
+    nvml().as_ref().ok().and_then(cuda_driver_version)
+}
+
 /// Full hardware snapshot. Cheap enough to call on demand (no background polling).
 pub fn detect() -> HardwareInfo {
     let sys = System::new_with_specifics(
@@ -107,9 +121,14 @@ pub fn detect() -> HardwareInfo {
         .unwrap_or(cpu_logical_cores)
         .max(1);
 
-    let (gpus, driver_version, nvml_error) = match nvml() {
-        Ok(n) => (read_gpus(n), n.sys_driver_version().ok(), None),
-        Err(e) => (Vec::new(), None, Some(e.clone())),
+    let (gpus, driver_version, cuda_driver_version, nvml_error) = match nvml() {
+        Ok(n) => (
+            read_gpus(n),
+            n.sys_driver_version().ok(),
+            cuda_driver_version(n),
+            None,
+        ),
+        Err(e) => (Vec::new(), None, None, Some(e.clone())),
     };
 
     HardwareInfo {
@@ -121,6 +140,7 @@ pub fn detect() -> HardwareInfo {
         ram_available_mb: ram_available / MIB,
         gpus,
         driver_version,
+        cuda_driver_version,
         nvml_error,
     }
 }
