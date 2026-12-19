@@ -217,7 +217,27 @@ export interface LogLine {
   text: string;
 }
 
+export interface GatewayConfig {
+  port: number;
+  lan: boolean;
+  max_queue: number;
+}
+
+export interface GatewayStatus {
+  running: boolean;
+  config: GatewayConfig;
+  urls: string[];
+  error: string | null;
+  active: number;
+  queued: number;
+  served: number;
+  rejected: number;
+}
+
 export const api = {
+  gatewayStatus: () => invoke<GatewayStatus>("gateway_status"),
+  gatewayApply: (config: GatewayConfig) => invoke<GatewayStatus>("gateway_apply", { config }),
+
   serverStart: () => invoke<ServerStatus>("server_start"),
   serverStop: () => invoke<ServerStatus>("server_stop"),
   serverRestart: () => invoke<ServerStatus>("server_restart"),

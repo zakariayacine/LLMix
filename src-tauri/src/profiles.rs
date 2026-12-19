@@ -19,8 +19,9 @@ pub const SPEC_TYPES: [&str; 13] = [
 const SPEC_NEEDS_DRAFT: [&str; 6] =
     ["draft-simple", "draft-eagle3", "draft-dflash", "draft-dspark", "draft-dflash2", "draft-lilicorr"];
 /// Flags owned by LLMix (process manager / gateway): refused in extra args.
-const RESERVED: [&str; 10] =
-    ["-m", "--model", "--host", "--port", "--api-key", "--api-key-file", "-np", "--parallel", "--ui", "--webui"];
+const RESERVED: [&str; 12] = [
+    "-m", "--model", "--host", "--port", "--api-key", "--api-key-file", "-np", "--parallel", "--ui", "--webui", "-a", "--alias",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

@@ -1,5 +1,6 @@
 mod commands;
 mod engine;
+mod gateway;
 mod hw;
 mod models;
 mod process;
@@ -9,6 +10,7 @@ mod settings;
 use std::sync::Arc;
 
 use engine::EngineManager;
+use gateway::Gateway;
 use process::{Event, ServerManager};
 use settings::SettingsStore;
 use tauri::{Emitter, Manager, RunEvent};
@@ -26,12 +28,20 @@ pub fn run() {
             app.manage(Arc::new(SettingsStore::load(cfg)));
 
             let handle = app.handle().clone();
-            app.manage(ServerManager::new(move |e| {
+            let server = ServerManager::new(move |e| {
                 let _ = match e {
                     Event::Status(s) => handle.emit("server-status", s),
                     Event::Log(l) => handle.emit("server-log", l),
                 };
-            }));
+            });
+            app.manage(Arc::clone(&server));
+
+            // The gateway listens from startup (idle cost: one socket).
+            let gateway = Gateway::new(server);
+            let cfg = app.state::<Arc<SettingsStore>>().get().gateway;
+            let g = Arc::clone(&gateway);
+            tauri::async_runtime::spawn(async move { g.apply(cfg).await });
+            app.manage(gateway);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -59,6 +69,8 @@ pub fn run() {
             server::server_status,
             server::server_logs,
             server::server_stats,
+            commands::gateway::gateway_status,
+            commands::gateway::gateway_apply,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -67,7 +79,11 @@ pub fn run() {
         if let RunEvent::Exit = event {
             // Stop llama-server cleanly; the job object also kills it if we crash.
             let server = handle.state::<Arc<ServerManager>>().inner().clone();
-            tauri::async_runtime::block_on(server.stop_async());
+            let gateway = handle.state::<Arc<Gateway>>().inner().clone();
+            tauri::async_runtime::block_on(async move {
+                gateway.stop().await;
+                server.stop_async().await;
+            });
         }
     });
 }

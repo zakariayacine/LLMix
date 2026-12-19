@@ -103,6 +103,27 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+/// State of llama-server as seen by the API gateway.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Upstream {
+    Ready { port: u16, model: String },
+    Loading { model: String },
+    Down,
+}
+
+/// API model name: file name without extension nor `-00001-of-00003` split suffix.
+pub fn model_alias(path: &str) -> String {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let stem = name.strip_suffix(".gguf").unwrap_or(name);
+    let b = stem.as_bytes();
+    let is_split = b.len() > 15
+        && b[b.len() - 15] == b'-'
+        && &stem[stem.len() - 9..stem.len() - 5] == "-of-"
+        && stem[stem.len() - 14..stem.len() - 9].bytes().all(|c| c.is_ascii_digit())
+        && stem[stem.len() - 5..].bytes().all(|c| c.is_ascii_digit());
+    if is_split { stem[..stem.len() - 15].to_string() } else { stem.to_string() }
+}
+
 fn main_gpu_used() -> Option<u64> {
     crate::hw::gpu_usage().iter().max_by_key(|g| g.vram_total_mb).map(|g| g.vram_used_mb)
 }
@@ -152,11 +173,15 @@ impl ServerManager {
         }
     }
 
-    /// Loopback port when the model is loaded and ready.
-    #[allow(dead_code)] // used by the gateway (step 7)
-    pub fn upstream_port(&self) -> Option<u16> {
+    /// Where the gateway should send requests.
+    pub fn upstream(&self) -> Upstream {
         let i = self.inner.lock().unwrap();
-        (i.state == State::Running).then_some(i.port).flatten()
+        let model = || i.model.as_deref().map(model_alias).unwrap_or_default();
+        match (i.state, i.port) {
+            (State::Running, Some(port)) => Upstream::Ready { port, model: model() },
+            (State::Starting, _) => Upstream::Loading { model: model() },
+            _ => Upstream::Down,
+        }
     }
 
     pub fn logs(&self) -> Vec<LogLine> {
@@ -194,7 +219,12 @@ impl ServerManager {
         let vram_baseline_mb = main_gpu_used();
         let mut args = launch.args.clone();
         args.extend(
-            ["--host", "127.0.0.1", "--port", &port.to_string(), "--no-ui", "--metrics"].map(String::from),
+            ["--host", "127.0.0.1", "--port", &port.to_string(), "--no-ui", "--metrics", "--alias"].map(String::from),
+        );
+        args.push(model_alias(&launch.model));
+        args.extend(
+            // The gateway sends one request at a time; streaming can be long.
+            ["--timeout", "3600"].map(String::from),
         );
         let command_line = crate::profiles::command_line(&launch.exe.display().to_string(), &args);
 
@@ -384,6 +414,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_alias_strips_extension_and_split_suffix() {
+        assert_eq!(model_alias(r"E:\m\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"), "Qwen4-35B-A3B-UD-Q4_K_M");
+        assert_eq!(model_alias("/m/SmolLM2-135M-Instruct-Q4_K_M.gguf"), "SmolLM2-135M-Instruct-Q4_K_M");
+        assert_eq!(model_alias("x-of-y.gguf"), "x-of-y");
+    }
+
+    #[test]
     fn free_port_is_loopback_and_nonzero() {
         assert!(free_port().unwrap() > 0);
     }
@@ -417,7 +454,7 @@ mod tests {
         println!("loaded in {:.1}s on port {:?}, pid {:?}", st.load_s.unwrap(), st.port, st.pid);
 
         // one completion to get timings
-        let port = m.upstream_port().unwrap();
+        let Upstream::Ready { port, .. } = m.upstream() else { panic!("not ready") };
         let body = serde_json::json!({"prompt": "Once upon a time", "n_predict": 32});
         let r: serde_json::Value = reqwest::Client::new()
             .post(format!("http://127.0.0.1:{port}/completion"))

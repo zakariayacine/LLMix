@@ -4,12 +4,14 @@ import HardwarePanel from "./components/HardwarePanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
 import ProfilesPanel from "./components/ProfilesPanel.vue";
 import ServerPanel from "./components/ServerPanel.vue";
+import GatewayPanel from "./components/GatewayPanel.vue";
 </script>
 
 <template>
   <main>
     <h1>LLMix</h1>
     <ServerPanel />
+    <GatewayPanel />
     <HardwarePanel />
     <ModelsPanel />
     <ProfilesPanel />

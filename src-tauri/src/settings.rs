@@ -6,6 +6,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gateway::GatewayConfig;
 use crate::profiles::Profile;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -19,6 +20,8 @@ pub struct Settings {
     pub profiles: Vec<Profile>,
     /// Id of the profile used to start llama-server.
     pub active_profile: Option<String>,
+    /// API gateway (port, local network).
+    pub gateway: GatewayConfig,
 }
 
 pub struct SettingsStore {
