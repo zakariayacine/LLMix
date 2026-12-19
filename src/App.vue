@@ -2,6 +2,7 @@
 import EnginePanel from "./components/EnginePanel.vue";
 import HardwarePanel from "./components/HardwarePanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
+import ProfilesPanel from "./components/ProfilesPanel.vue";
 </script>
 
 <template>
@@ -9,6 +10,7 @@ import ModelsPanel from "./components/ModelsPanel.vue";
     <h1>LLMix</h1>
     <HardwarePanel />
     <ModelsPanel />
+    <ProfilesPanel />
     <EnginePanel />
   </main>
 </template>

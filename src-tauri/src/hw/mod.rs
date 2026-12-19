@@ -5,7 +5,7 @@ mod detect;
 mod suggest;
 
 pub use detect::{cuda_version, detect, gpu_usage};
-pub use suggest::{suggest, ModelHint, Suggestion};
+pub use suggest::{suggest, ModelHint, Suggestion, NGL_ALL};
 
 use serde::Serialize;
 

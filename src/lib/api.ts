@@ -77,7 +77,58 @@ export interface ModelEntry {
 export interface Settings {
   models_dir: string | null;
   model_path: string | null;
+  active_profile: string | null;
 }
+
+export interface Params {
+  ctx: number | null;
+  threads: number | null;
+  ngl: number | null;
+  batch: number | null;
+  ubatch: number | null;
+  parallel: number;
+  cache_type_k: string | null;
+  cache_type_v: string | null;
+  flash_attn: string | null;
+  load_mode: string | null;
+  fit: string | null;
+  mlock: boolean;
+  cpu_moe: boolean;
+  n_cpu_moe: number | null;
+  moe_cache_mib: number | null;
+  moe_cache_cpu_share: number | null;
+  spec_type: string | null;
+  spec_draft_n_max: number | null;
+  draft_model: string | null;
+  extra_args: string;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  builtin: string | null;
+  description: string;
+  params: Params;
+}
+
+export interface ProfilesList {
+  profiles: Profile[];
+  active: string;
+}
+
+export interface ProfileCheck {
+  args: string[];
+  command_line: string;
+  errors: string[];
+  warnings: string[];
+  unknown_flags: string[] | null;
+}
+
+export const KV_TYPES = ["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+export const SPEC_TYPES = [
+  "none", "draft-mtp", "draft-simple", "draft-eagle3", "draft-dflash", "draft-dspark", "draft-dflash2",
+  "draft-lilicorr", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-mod", "ngram-cache",
+];
 
 export interface Suggestion {
   threads: number;
@@ -136,6 +187,13 @@ export const api = {
   listDrives: () => invoke<DriveInfo[]>("list_drives"),
   scanModels: (dir: string) => invoke<ModelEntry[]>("scan_models", { dir }),
   selectModel: (path: string | null) => invoke<Settings>("select_model", { path }),
+
+  listProfiles: () => invoke<ProfilesList>("list_profiles"),
+  saveProfile: (profile: Profile) => invoke<Profile>("save_profile", { profile }),
+  deleteProfile: (id: string) => invoke<void>("delete_profile", { id }),
+  resetProfile: (id: string) => invoke<Profile>("reset_profile", { id }),
+  setActiveProfile: (id: string) => invoke<void>("set_active_profile", { id }),
+  checkProfile: (profile: Profile) => invoke<ProfileCheck>("check_profile", { profile }),
 
   getHardware: () => invoke<HardwareInfo>("get_hardware"),
   suggestParams: (model?: ModelHint) => invoke<Suggestion>("suggest_params", { model }),

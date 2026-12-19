@@ -6,6 +6,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::profiles::Profile;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -13,6 +15,10 @@ pub struct Settings {
     pub models_dir: Option<String>,
     /// Selected model: path of its first GGUF file.
     pub model_path: Option<String>,
+    /// Launch profiles (built-ins are added on first use).
+    pub profiles: Vec<Profile>,
+    /// Id of the profile used to start llama-server.
+    pub active_profile: Option<String>,
 }
 
 pub struct SettingsStore {
