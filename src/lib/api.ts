@@ -182,7 +182,49 @@ export interface EngineProgress {
   total: number;
 }
 
+export type ServerState = "stopped" | "starting" | "running" | "stopping" | "crashed";
+
+export interface Speed {
+  prompt_tps: number | null;
+  prompt_tokens: number | null;
+  gen_tps: number | null;
+  gen_tokens: number | null;
+}
+
+export interface ServerStatus {
+  state: ServerState;
+  pid: number | null;
+  port: number | null;
+  uptime_s: number | null;
+  load_s: number | null;
+  profile: string | null;
+  model: string | null;
+  error: string | null;
+  speed: Speed;
+  command_line: string | null;
+}
+
+export interface ServerStats {
+  ram_mb: number | null;
+  vram_process_mb: number | null;
+  vram_used_mb: number | null;
+  vram_total_mb: number | null;
+  vram_delta_mb: number | null;
+}
+
+export interface LogLine {
+  ts: number;
+  text: string;
+}
+
 export const api = {
+  serverStart: () => invoke<ServerStatus>("server_start"),
+  serverStop: () => invoke<ServerStatus>("server_stop"),
+  serverRestart: () => invoke<ServerStatus>("server_restart"),
+  serverStatus: () => invoke<ServerStatus>("server_status"),
+  serverLogs: () => invoke<LogLine[]>("server_logs"),
+  serverStats: () => invoke<ServerStats>("server_stats"),
+
   getSettings: () => invoke<Settings>("get_settings"),
   listDrives: () => invoke<DriveInfo[]>("list_drives"),
   scanModels: (dir: string) => invoke<ModelEntry[]>("scan_models", { dir }),

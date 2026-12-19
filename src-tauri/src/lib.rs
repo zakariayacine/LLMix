@@ -2,19 +2,21 @@ mod commands;
 mod engine;
 mod hw;
 mod models;
+mod process;
 mod profiles;
 mod settings;
 
 use std::sync::Arc;
 
 use engine::EngineManager;
+use process::{Event, ServerManager};
 use settings::SettingsStore;
-use tauri::Manager;
+use tauri::{Emitter, Manager, RunEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     use commands::*;
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -22,6 +24,14 @@ pub fn run() {
             app.manage(Arc::new(EngineManager::new(root)));
             let cfg = app.path().app_config_dir()?.join("settings.json");
             app.manage(Arc::new(SettingsStore::load(cfg)));
+
+            let handle = app.handle().clone();
+            app.manage(ServerManager::new(move |e| {
+                let _ = match e {
+                    Event::Status(s) => handle.emit("server-status", s),
+                    Event::Log(l) => handle.emit("server-log", l),
+                };
+            }));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -43,7 +53,21 @@ pub fn run() {
             commands::profiles::reset_profile,
             commands::profiles::set_active_profile,
             commands::profiles::check_profile,
+            server::server_start,
+            server::server_stop,
+            server::server_restart,
+            server::server_status,
+            server::server_logs,
+            server::server_stats,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            // Stop llama-server cleanly; the job object also kills it if we crash.
+            let server = handle.state::<Arc<ServerManager>>().inner().clone();
+            tauri::async_runtime::block_on(server.stop_async());
+        }
+    });
 }

@@ -1,0 +1,444 @@
+//! llama-server process manager: start / stop / restart, live logs, health,
+//! speed (tokens/s) and memory usage.
+//!
+//! llama-server always listens on 127.0.0.1 on a free port chosen at start;
+//! only the LLMix gateway talks to it.
+
+mod job;
+pub mod logs;
+
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::sync::oneshot;
+
+use job::Job;
+use logs::{LogBuffer, LogLine, Speed};
+
+/// Model loading can be long (tens of GB from disk): generous limit.
+const START_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const HEALTH_INTERVAL: Duration = Duration::from_millis(400);
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Stopped,
+    Starting,
+    Running,
+    Stopping,
+    Crashed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerStatus {
+    pub state: State,
+    pub pid: Option<u32>,
+    /// Loopback port of llama-server (internal, used by the gateway).
+    pub port: Option<u16>,
+    pub uptime_s: Option<u64>,
+    /// Seconds spent loading the model (Starting → Running).
+    pub load_s: Option<f64>,
+    pub profile: Option<String>,
+    pub model: Option<String>,
+    pub error: Option<String>,
+    pub speed: Speed,
+    pub command_line: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerStats {
+    pub ram_mb: Option<u64>,
+    /// VRAM used by llama-server itself (NVML; often unavailable under Windows WDDM).
+    pub vram_process_mb: Option<u64>,
+    pub vram_used_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+    /// GPU VRAM used now minus before launch: estimate of llama-server's share when NVML
+    /// cannot report per-process usage.
+    pub vram_delta_mb: Option<u64>,
+}
+
+/// What to launch (resolved by the caller from settings, profile and engine).
+pub struct Launch {
+    pub exe: PathBuf,
+    pub args: Vec<String>,
+    pub profile: String,
+    pub model: String,
+}
+
+pub enum Event {
+    Status(ServerStatus),
+    Log(LogLine),
+}
+
+struct Inner {
+    state: State,
+    generation: u64,
+    pid: Option<u32>,
+    port: Option<u16>,
+    started_at: Option<Instant>,
+    load_s: Option<f64>,
+    profile: Option<String>,
+    model: Option<String>,
+    error: Option<String>,
+    command_line: Option<String>,
+    kill: Option<oneshot::Sender<()>>,
+    /// GPU VRAM used just before launch.
+    vram_baseline_mb: Option<u64>,
+}
+
+pub struct ServerManager {
+    inner: Mutex<Inner>,
+    logs: Mutex<LogBuffer>,
+    speed: Mutex<Speed>,
+    emit: Box<dyn Fn(Event) + Send + Sync>,
+    job: Option<Job>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn main_gpu_used() -> Option<u64> {
+    crate::hw::gpu_usage().iter().max_by_key(|g| g.vram_total_mb).map(|g| g.vram_used_mb)
+}
+
+/// A free loopback port (bound then released; the tiny race is acceptable here).
+fn free_port() -> std::io::Result<u16> {
+    Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
+}
+
+impl ServerManager {
+    pub fn new(emit: impl Fn(Event) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Inner {
+                state: State::Stopped,
+                generation: 0,
+                pid: None,
+                port: None,
+                started_at: None,
+                load_s: None,
+                profile: None,
+                model: None,
+                error: None,
+                command_line: None,
+                kill: None,
+                vram_baseline_mb: None,
+            }),
+            logs: Mutex::new(LogBuffer::default()),
+            speed: Mutex::new(Speed::default()),
+            emit: Box::new(emit),
+            job: Job::new().ok(),
+        })
+    }
+
+    pub fn status(&self) -> ServerStatus {
+        let i = self.inner.lock().unwrap();
+        ServerStatus {
+            state: i.state,
+            pid: i.pid,
+            port: i.port,
+            uptime_s: i.started_at.map(|t| t.elapsed().as_secs()),
+            load_s: i.load_s,
+            profile: i.profile.clone(),
+            model: i.model.clone(),
+            error: i.error.clone(),
+            speed: *self.speed.lock().unwrap(),
+            command_line: i.command_line.clone(),
+        }
+    }
+
+    /// Loopback port when the model is loaded and ready.
+    #[allow(dead_code)] // used by the gateway (step 7)
+    pub fn upstream_port(&self) -> Option<u16> {
+        let i = self.inner.lock().unwrap();
+        (i.state == State::Running).then_some(i.port).flatten()
+    }
+
+    pub fn logs(&self) -> Vec<LogLine> {
+        self.logs.lock().unwrap().snapshot()
+    }
+
+    fn emit_status(&self) {
+        (self.emit)(Event::Status(self.status()));
+    }
+
+    fn log(&self, text: String) {
+        let line = LogLine { ts: now_ms(), text };
+        self.logs.lock().unwrap().push(line.clone());
+        (self.emit)(Event::Log(line));
+    }
+
+    /// Set the state only if `generation` is still the current run.
+    fn set_state(&self, generation: u64, f: impl FnOnce(&mut Inner)) -> bool {
+        let mut i = self.inner.lock().unwrap();
+        if i.generation != generation {
+            return false;
+        }
+        f(&mut i);
+        drop(i);
+        self.emit_status();
+        true
+    }
+
+    pub fn start(self: &Arc<Self>, launch: Launch) -> Result<ServerStatus, String> {
+        let mut inner = self.inner.lock().unwrap();
+        if matches!(inner.state, State::Starting | State::Running | State::Stopping) {
+            return Err("llama-server est déjà lancé.".into());
+        }
+        let port = free_port().map_err(|e| format!("aucun port libre : {e}"))?;
+        let vram_baseline_mb = main_gpu_used();
+        let mut args = launch.args.clone();
+        args.extend(
+            ["--host", "127.0.0.1", "--port", &port.to_string(), "--no-ui", "--metrics"].map(String::from),
+        );
+        let command_line = crate::profiles::command_line(&launch.exe.display().to_string(), &args);
+
+        let mut cmd = tokio::process::Command::new(&launch.exe);
+        cmd.args(&args)
+            .current_dir(launch.exe.parent().unwrap_or(std::path::Path::new(".")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = cmd.spawn().map_err(|e| format!("lancement impossible : {e}"))?;
+
+        #[cfg(windows)]
+        if let (Some(job), Some(h)) = (&self.job, child.raw_handle()) {
+            let _ = job.assign(h);
+        }
+
+        inner.generation += 1;
+        let generation = inner.generation;
+        let (kill_tx, kill_rx) = oneshot::channel();
+        *inner = Inner {
+            state: State::Starting,
+            generation,
+            pid: child.id(),
+            port: Some(port),
+            started_at: Some(Instant::now()),
+            load_s: None,
+            profile: Some(launch.profile),
+            model: Some(launch.model),
+            error: None,
+            command_line: Some(command_line.clone()),
+            kill: Some(kill_tx),
+            vram_baseline_mb,
+        };
+        drop(inner);
+
+        self.logs.lock().unwrap().clear();
+        *self.speed.lock().unwrap() = Speed::default();
+        self.log(format!("[LLMix] {command_line}"));
+
+        if let Some(out) = child.stdout.take() {
+            self.spawn_reader(out, generation);
+        }
+        if let Some(err) = child.stderr.take() {
+            self.spawn_reader(err, generation);
+        }
+        self.spawn_monitor(child, kill_rx, generation);
+        self.spawn_health(port, generation);
+
+        self.emit_status();
+        Ok(self.status())
+    }
+
+    fn spawn_reader(self: &Arc<Self>, stream: impl AsyncRead + Unpin + Send + 'static, generation: u64) {
+        let me = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let mut lines = BufReader::new(stream).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if me.inner.lock().unwrap().generation != generation {
+                    break;
+                }
+                let finished_request = me.speed.lock().unwrap().update(&line);
+                me.log(line);
+                if finished_request {
+                    me.emit_status();
+                }
+            }
+        });
+    }
+
+    fn spawn_monitor(
+        self: &Arc<Self>,
+        mut child: tokio::process::Child,
+        kill_rx: oneshot::Receiver<()>,
+        generation: u64,
+    ) {
+        let me = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let exit = tokio::select! {
+                status = child.wait() => status,
+                _ = kill_rx => {
+                    let _ = child.kill().await;
+                    child.wait().await
+                }
+            };
+            let requested = me.inner.lock().unwrap().state == State::Stopping;
+            let code = exit.as_ref().ok().and_then(|s| s.code());
+            me.log(format!("[LLMix] llama-server arrêté (code {code:?})"));
+            me.set_state(generation, |i| {
+                i.pid = None;
+                i.port = None;
+                i.started_at = None;
+                i.kill = None;
+                if requested {
+                    i.state = State::Stopped;
+                } else {
+                    i.state = State::Crashed;
+                    i.error.get_or_insert_with(|| {
+                        format!("llama-server s'est arrêté de façon inattendue (code {code:?}). Voir les logs.")
+                    });
+                }
+            });
+        });
+    }
+
+    fn spawn_health(self: &Arc<Self>, port: u16, generation: u64) {
+        let me = Arc::clone(self);
+        tauri::async_runtime::spawn(async move {
+            let http = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+            let url = format!("http://127.0.0.1:{port}/health");
+            let t0 = Instant::now();
+            loop {
+                tokio::time::sleep(HEALTH_INTERVAL).await;
+                {
+                    let i = me.inner.lock().unwrap();
+                    if i.generation != generation || i.state != State::Starting {
+                        return;
+                    }
+                }
+                // 503 while loading, 200 when ready.
+                if let Ok(r) = http.get(&url).send().await
+                    && r.status().is_success()
+                {
+                    let load = t0.elapsed().as_secs_f64();
+                    me.set_state(generation, |i| {
+                        if i.state == State::Starting {
+                            i.state = State::Running;
+                            i.load_s = Some(load);
+                        }
+                    });
+                    me.log(format!("[LLMix] modèle prêt en {load:.1} s"));
+                    return;
+                }
+                if t0.elapsed() > START_TIMEOUT {
+                    me.set_state(generation, |i| {
+                        i.error = Some("Délai de chargement dépassé (15 min).".into());
+                    });
+                    me.stop_async().await;
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Stop llama-server (TerminateProcess) and wait for it to exit.
+    pub async fn stop_async(&self) {
+        let kill = {
+            let mut i = self.inner.lock().unwrap();
+            if !matches!(i.state, State::Starting | State::Running) {
+                return;
+            }
+            i.state = State::Stopping;
+            i.kill.take()
+        };
+        self.emit_status();
+        if let Some(k) = kill {
+            let _ = k.send(());
+        }
+        let t0 = Instant::now();
+        while self.inner.lock().unwrap().state == State::Stopping && t0.elapsed() < STOP_TIMEOUT {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Memory usage of the running server.
+    pub fn stats(&self) -> ServerStats {
+        let (pid, baseline) = {
+            let i = self.inner.lock().unwrap();
+            (i.pid, i.vram_baseline_mb)
+        };
+        let gpu = crate::hw::gpu_usage();
+        let main = gpu.iter().max_by_key(|g| g.vram_total_mb);
+        ServerStats {
+            ram_mb: pid.and_then(crate::hw::process_ram_mb),
+            vram_process_mb: pid.and_then(crate::hw::process_vram_mb),
+            vram_used_mb: main.map(|g| g.vram_used_mb),
+            vram_total_mb: main.map(|g| g.vram_total_mb),
+            vram_delta_mb: pid.and(baseline).zip(main).map(|(b, g)| g.vram_used_mb.saturating_sub(b)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn free_port_is_loopback_and_nonzero() {
+        assert!(free_port().unwrap() > 0);
+    }
+
+    /// Start the real llama-server with a small model, wait for Running, then stop.
+    /// `$env:LLMIX_SERVER_EXE=...; $env:LLMIX_TEST_MODEL=...; cargo test --lib real_server -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn real_server_lifecycle() {
+        let exe = std::env::var("LLMIX_SERVER_EXE").expect("LLMIX_SERVER_EXE");
+        let model = std::env::var("LLMIX_TEST_MODEL").expect("LLMIX_TEST_MODEL");
+        let events = Arc::new(Mutex::new(Vec::<State>::new()));
+        let ev = Arc::clone(&events);
+        let m = ServerManager::new(move |e| {
+            if let Event::Status(s) = e {
+                let mut v = ev.lock().unwrap();
+                if v.last() != Some(&s.state) {
+                    v.push(s.state);
+                }
+            }
+        });
+        let args = crate::profiles::builtin("custom").unwrap().params.to_args(&model, 8);
+        m.start(Launch { exe: exe.into(), args, profile: "test".into(), model: model.clone() }).unwrap();
+
+        let t0 = Instant::now();
+        while m.status().state == State::Starting && t0.elapsed() < Duration::from_secs(120) {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let st = m.status();
+        assert_eq!(st.state, State::Running, "logs: {:#?}", m.logs().iter().rev().take(20).collect::<Vec<_>>());
+        println!("loaded in {:.1}s on port {:?}, pid {:?}", st.load_s.unwrap(), st.port, st.pid);
+
+        // one completion to get timings
+        let port = m.upstream_port().unwrap();
+        let body = serde_json::json!({"prompt": "Once upon a time", "n_predict": 32});
+        let r: serde_json::Value = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/completion"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        println!("completion: {:?}", r["content"]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let speed = m.status().speed;
+        println!("speed: {speed:?}");
+        println!("stats: {:?}", m.stats());
+        assert!(speed.gen_tps.is_some(), "timing lines not parsed");
+
+        m.stop_async().await;
+        assert_eq!(m.status().state, State::Stopped);
+        println!("states: {:?}", events.lock().unwrap());
+        // llama-server must not listen anymore
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+}

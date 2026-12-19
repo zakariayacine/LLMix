@@ -145,6 +145,40 @@ pub fn detect() -> HardwareInfo {
     }
 }
 
+/// Resident memory (working set) of a process, in MiB.
+pub fn process_ram_mb(pid: u32) -> Option<u64> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate};
+    let mut sys = System::new().ok()?;
+    let pid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_memory(),
+    );
+    sys.process(pid).map(|p| p.memory() / MIB)
+}
+
+/// VRAM used by a process according to NVML. Under Windows WDDM the driver
+/// often does not report it (returns None).
+pub fn process_vram_mb(pid: u32) -> Option<u64> {
+    use nvml_wrapper::enums::device::UsedGpuMemory;
+    let nvml = nvml().as_ref().ok()?;
+    let mut total = 0u64;
+    let mut found = false;
+    for i in 0..nvml.device_count().ok()? {
+        let Ok(dev) = nvml.device_by_index(i) else { continue };
+        for p in dev.running_compute_processes().unwrap_or_default() {
+            if p.pid == pid
+                && let UsedGpuMemory::Used(b) = p.used_gpu_memory
+            {
+                total += b;
+                found = true;
+            }
+        }
+    }
+    found.then_some(total / MIB)
+}
+
 /// Lightweight GPU-only refresh (for live VRAM display while the model runs).
 pub fn gpu_usage() -> Vec<GpuInfo> {
     match nvml() {

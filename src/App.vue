@@ -3,11 +3,13 @@ import EnginePanel from "./components/EnginePanel.vue";
 import HardwarePanel from "./components/HardwarePanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
 import ProfilesPanel from "./components/ProfilesPanel.vue";
+import ServerPanel from "./components/ServerPanel.vue";
 </script>
 
 <template>
   <main>
     <h1>LLMix</h1>
+    <ServerPanel />
     <HardwarePanel />
     <ModelsPanel />
     <ProfilesPanel />

@@ -1,6 +1,7 @@
 //! Tauri commands called by the Vue UI, grouped by feature.
 
 pub mod profiles;
+pub mod server;
 
 use std::sync::Arc;
 
