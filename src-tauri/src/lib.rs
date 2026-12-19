@@ -1,10 +1,46 @@
 mod engine;
 mod hw;
+mod models;
+mod settings;
 
 use std::sync::Arc;
 
 use engine::{BuildChoice, Channel, EngineError, EngineManager, EngineStatus, InstalledBuild};
+use settings::{Settings, SettingsStore};
 use tauri::{Emitter, Manager, State};
+
+type SettingsState<'a> = State<'a, Arc<SettingsStore>>;
+
+// ---------- settings ----------
+
+#[tauri::command]
+fn get_settings(settings: SettingsState<'_>) -> Settings {
+    settings.get()
+}
+
+// ---------- models ----------
+
+#[tauri::command]
+async fn list_drives() -> Vec<models::DriveInfo> {
+    tauri::async_runtime::spawn_blocking(models::list_drives).await.unwrap_or_default()
+}
+
+/// Scan a folder for GGUF models and remember it as the models folder.
+#[tauri::command]
+async fn scan_models(settings: SettingsState<'_>, dir: String) -> Result<Vec<models::ModelEntry>, String> {
+    let path = std::path::PathBuf::from(&dir);
+    let found = tauri::async_runtime::spawn_blocking(move || models::scan(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("{dir} : {e}"))?;
+    settings.update(|s| s.models_dir = Some(dir)).map_err(|e| e.to_string())?;
+    Ok(found)
+}
+
+#[tauri::command]
+fn select_model(settings: SettingsState<'_>, path: Option<String>) -> Result<Settings, String> {
+    settings.update(|s| s.model_path = path).map_err(|e| e.to_string())
+}
 
 // ---------- hardware ----------
 
@@ -74,12 +110,19 @@ async fn engine_validate_args(engine: Engine<'_>, args: String) -> Result<Vec<St
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let root = app.path().app_local_data_dir()?.join("engine");
             app.manage(Arc::new(EngineManager::new(root)));
+            let cfg = app.path().app_config_dir()?.join("settings.json");
+            app.manage(Arc::new(SettingsStore::load(cfg)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            get_settings,
+            list_drives,
+            scan_models,
+            select_model,
             get_hardware,
             suggest_params,
             get_gpu_usage,

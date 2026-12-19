@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import EnginePanel from "./components/EnginePanel.vue";
 import HardwarePanel from "./components/HardwarePanel.vue";
+import ModelsPanel from "./components/ModelsPanel.vue";
 </script>
 
 <template>
   <main>
     <h1>LLMix</h1>
     <HardwarePanel />
+    <ModelsPanel />
     <EnginePanel />
   </main>
 </template>
@@ -20,6 +22,7 @@ import HardwarePanel from "./components/HardwarePanel.vue";
   --muted: #6b7280;
   --danger: #c0392b;
   --ok: #1e8e4e;
+  --warn: #b26a00;
   --accent: #3b6fe0;
   --code: #eef0f3;
   font-family: "Segoe UI", system-ui, sans-serif;
@@ -36,6 +39,7 @@ import HardwarePanel from "./components/HardwarePanel.vue";
     --muted: #9aa1ab;
     --danger: #ff6b5e;
     --ok: #4cc38a;
+    --warn: #f0b44c;
     --accent: #6c95f5;
     --code: #262a31;
   }

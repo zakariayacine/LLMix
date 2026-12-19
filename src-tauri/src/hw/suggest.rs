@@ -35,6 +35,12 @@ pub struct ModelHint {
     pub n_layers: Option<u32>,
     /// Mixture-of-Experts model (e.g. "...-A3B").
     pub is_moe: bool,
+    /// KV-cache bytes per token with q8_0 K/V, computed from GGUF attention geometry.
+    #[serde(default)]
+    pub kv_bytes_per_token: Option<u64>,
+    /// Training context length: no point suggesting more.
+    #[serde(default)]
+    pub context_length: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -47,18 +53,39 @@ pub struct Suggestion {
     pub notes: Vec<String>,
 }
 
-fn kv_mb(ctx: u32) -> u64 {
-    (ctx as u64).div_ceil(1024) * KV_MB_PER_1K_CTX
+/// Chooses `-c` from a VRAM budget, using the model's KV geometry when known.
+struct CtxPicker {
+    kv_mb_per_1k: u64,
+    tiers: Vec<u32>,
 }
 
-/// Largest context tier whose KV cache fits in `budget_mb`, or the smallest tier.
-fn pick_ctx(budget_mb: i64) -> (u32, bool) {
-    for &c in &CTX_TIERS {
-        if budget_mb >= kv_mb(c) as i64 {
-            return (c, true);
+impl CtxPicker {
+    fn new(model: &ModelHint) -> Self {
+        let kv_mb_per_1k = model
+            .kv_bytes_per_token
+            .map(|b| (b * 1024).div_ceil(1024 * 1024).max(1))
+            .unwrap_or(KV_MB_PER_1K_CTX);
+        let max = model.context_length.map_or(u32::MAX, |c| c.min(u32::MAX as u64) as u32);
+        let mut tiers: Vec<u32> = CTX_TIERS.iter().copied().filter(|&c| c <= max).collect();
+        if tiers.is_empty() {
+            tiers.push(max.max(512));
         }
+        Self { kv_mb_per_1k, tiers }
     }
-    (*CTX_TIERS.last().unwrap(), false)
+
+    fn kv_mb(&self, ctx: u32) -> u64 {
+        (ctx as u64).div_ceil(1024) * self.kv_mb_per_1k
+    }
+
+    /// Largest tier whose KV cache fits in `budget_mb`, or the smallest tier.
+    fn pick(&self, budget_mb: i64) -> (u32, bool) {
+        for &c in &self.tiers {
+            if budget_mb >= self.kv_mb(c) as i64 {
+                return (c, true);
+            }
+        }
+        (*self.tiers.last().unwrap(), false)
+    }
 }
 
 pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
@@ -80,10 +107,11 @@ pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
         }
     };
 
+    let cp = CtxPicker::new(model);
     let ram_usable = hw.ram_total_mb.saturating_sub(RAM_RESERVE_MB);
 
     let Some(gpu) = hw.main_gpu() else {
-        let (ctx, _) = pick_ctx(ram_usable as i64 - model.size_mb.unwrap_or(0) as i64);
+        let (ctx, _) = cp.pick(ram_usable as i64 - model.size_mb.unwrap_or(0) as i64);
         notes.push("Aucun GPU NVIDIA détecté : exécution 100 % CPU (-ngl 0).".into());
         return Suggestion { threads, ngl: 0, cpu_moe: false, ctx, notes };
     };
@@ -102,7 +130,7 @@ pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
     let compute = COMPUTE_BUFFER_MB as i64;
 
     let Some(size) = model.size_mb.map(|s| s as i64) else {
-        let (ctx, _) = pick_ctx(usable - compute - usable / 2);
+        let (ctx, _) = cp.pick(usable - compute - usable / 2);
         notes.push("Modèle non choisi : valeurs génériques, à affiner après sélection.".into());
         return Suggestion { threads, ngl: NGL_ALL, cpu_moe: false, ctx, notes };
     };
@@ -114,7 +142,7 @@ pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
     }
 
     // 1. Whole model on GPU?
-    let (ctx_full, fits_full) = pick_ctx(usable - compute - size);
+    let (ctx_full, fits_full) = cp.pick(usable - compute - size);
     if fits_full {
         notes.push(format!("Le modèle tient entièrement en VRAM ({} Mo) : -ngl {NGL_ALL}.", gpu.vram_total_mb));
         return Suggestion { threads, ngl: NGL_ALL, cpu_moe: false, ctx: ctx_full, notes };
@@ -123,7 +151,7 @@ pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
     // 2. MoE: keep experts in RAM, everything else on GPU.
     if model.is_moe {
         let gpu_weights = (size as f64 * MOE_GPU_SHARE) as i64;
-        let (ctx, ok) = pick_ctx(usable - compute - gpu_weights);
+        let (ctx, ok) = cp.pick(usable - compute - gpu_weights);
         notes.push(
             "Modèle MoE trop gros pour la VRAM : --cpu-moe (experts en RAM, attention sur GPU).".into(),
         );
@@ -134,8 +162,8 @@ pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
     }
 
     // 3. Dense model: partial offload, proportional to the VRAM left after KV.
-    let (ctx, _) = pick_ctx((usable - compute) / 4);
-    let budget = (usable - compute - kv_mb(ctx) as i64).max(0);
+    let (ctx, _) = cp.pick((usable - compute) / 4);
+    let budget = (usable - compute - cp.kv_mb(ctx) as i64).max(0);
     let ngl = match model.n_layers {
         Some(n) if n > 0 => {
             let per_layer = (size / n as i64).max(1);
@@ -182,7 +210,7 @@ mod tests {
     }
 
     // Qwen 35B-A3B UD-Q4_K_M is ~21 GB.
-    const QWEN_MOE: ModelHint = ModelHint { size_mb: Some(21_500), n_layers: Some(48), is_moe: true };
+    const QWEN_MOE: ModelHint = ModelHint { size_mb: Some(21_500), n_layers: Some(48), is_moe: true, kv_bytes_per_token: None, context_length: None };
 
     #[test]
     fn rtx_3070ti_moe_matches_reference_profile() {
@@ -202,7 +230,7 @@ mod tests {
 
     #[test]
     fn small_model_fits_fully_on_gpu() {
-        let m = ModelHint { size_mb: Some(4_500), n_layers: Some(32), is_moe: false };
+        let m = ModelHint { size_mb: Some(4_500), n_layers: Some(32), is_moe: false, kv_bytes_per_token: None, context_length: None };
         let s = suggest(&hw(Some(8192), 65536, 8), &m);
         assert_eq!(s.ngl, NGL_ALL);
         assert!(!s.cpu_moe);
@@ -210,7 +238,7 @@ mod tests {
 
     #[test]
     fn dense_model_partial_offload() {
-        let m = ModelHint { size_mb: Some(16_000), n_layers: Some(40), is_moe: false };
+        let m = ModelHint { size_mb: Some(16_000), n_layers: Some(40), is_moe: false, kv_bytes_per_token: None, context_length: None };
         let s = suggest(&hw(Some(8192), 65536, 8), &m);
         assert!(!s.cpu_moe);
         assert!(s.ngl > 0 && s.ngl < 40, "ngl was {}", s.ngl);
@@ -242,6 +270,47 @@ mod tests {
         h.gpus[0].vram_used_mb = 4500;
         h.gpus[0].vram_free_mb = 8192 - 4500;
         let s = suggest(&h, &QWEN_MOE);
+        assert!(s.ctx < 16384, "ctx was {}", s.ctx);
+    }
+
+    /// Values read from the real unsloth Qwen4-35B-A3B UD-Q4_K_M header (2 parts, 32.8 GB),
+    /// on the dev machine (8 P-cores, 2 GB of VRAM already used).
+    #[test]
+    fn real_qwen4_q4_on_dev_machine() {
+        let m = ModelHint {
+            size_mb: Some(33_560),
+            n_layers: Some(41),
+            is_moe: true,
+            kv_bytes_per_token: Some(11_968),
+            context_length: Some(1_048_576),
+        };
+        let mut h = hw(Some(8192), 65536, 24);
+        h.cpu_performance_cores = Some(8);
+        h.gpus[0].vram_used_mb = 1968;
+        h.gpus[0].vram_free_mb = 8192 - 1968;
+        let s = suggest(&h, &m);
+        assert_eq!((s.threads, s.ngl, s.cpu_moe, s.ctx), (8, NGL_ALL, true, 16384));
+    }
+
+    #[test]
+    fn context_capped_by_training_length() {
+        let m = ModelHint { size_mb: Some(2_000), context_length: Some(8192), ..Default::default() };
+        let s = suggest(&hw(Some(8192), 65536, 8), &m);
+        assert_eq!(s.ctx, 8192);
+        let tiny = ModelHint { size_mb: Some(500), context_length: Some(2048), ..Default::default() };
+        assert_eq!(suggest(&hw(Some(8192), 65536, 8), &tiny).ctx, 2048);
+    }
+
+    #[test]
+    fn heavy_kv_model_gets_smaller_context() {
+        // Old-style MHA model: ~0.5 MiB/token ? 16k ctx would need 8 GB of KV.
+        let m = ModelHint {
+            size_mb: Some(4_000),
+            n_layers: Some(32),
+            kv_bytes_per_token: Some(557_056),
+            ..Default::default()
+        };
+        let s = suggest(&hw(Some(8192), 65536, 8), &m);
         assert!(s.ctx < 16384, "ctx was {}", s.ctx);
     }
 

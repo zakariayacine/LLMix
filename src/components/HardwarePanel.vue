@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import { api, gb, type HardwareInfo, type Suggestion } from "../lib/api";
+import { store } from "../lib/store";
 
 const hw = ref<HardwareInfo | null>(null);
 const sugg = ref<Suggestion | null>(null);
@@ -11,7 +12,10 @@ async function refresh() {
   loading.value = true;
   error.value = "";
   try {
-    [hw.value, sugg.value] = await Promise.all([api.getHardware(), api.suggestParams()]);
+    [hw.value, sugg.value] = await Promise.all([
+      api.getHardware(),
+      api.suggestParams(store.selectedModel?.hint),
+    ]);
   } catch (e) {
     error.value = String(e);
   } finally {
@@ -20,6 +24,8 @@ async function refresh() {
 }
 
 onMounted(refresh);
+// Suggestions depend on the selected model (size, layers, KV geometry).
+watch(() => store.selectedModel?.path, refresh);
 </script>
 
 <template>
@@ -62,7 +68,10 @@ onMounted(refresh);
     </dl>
 
     <div v-if="sugg" class="sugg">
-      <h3>Suggestion de départ</h3>
+      <h3>
+        Suggestion de départ
+        <span class="muted">— {{ store.selectedModel ? store.selectedModel.name : "aucun modèle choisi" }}</span>
+      </h3>
       <code>-t {{ sugg.threads }} -ngl {{ sugg.ngl }} -c {{ sugg.ctx }}<template v-if="sugg.cpu_moe"> --cpu-moe</template></code>
       <ul>
         <li v-for="n in sugg.notes" :key="n">{{ n }}</li>

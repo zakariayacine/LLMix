@@ -22,9 +22,61 @@ export interface HardwareInfo {
 }
 
 export interface ModelHint {
-  size_mb?: number;
-  n_layers?: number;
+  size_mb?: number | null;
+  n_layers?: number | null;
   is_moe: boolean;
+  kv_bytes_per_token?: number | null;
+  context_length?: number | null;
+}
+
+export interface DriveInfo {
+  mount: string;
+  label: string;
+  file_system: string;
+  kind: string;
+  total_bytes: number;
+  free_bytes: number;
+  removable: boolean;
+}
+
+export interface GgufInfo {
+  version: number;
+  architecture: string | null;
+  name: string | null;
+  file_type: string | null;
+  block_count: number | null;
+  context_length: number | null;
+  embedding_length: number | null;
+  head_count: number | null;
+  head_count_kv: number | null;
+  key_length: number | null;
+  value_length: number | null;
+  expert_count: number | null;
+  expert_used_count: number | null;
+  full_attention_interval: number | null;
+  split_count: number | null;
+}
+
+export interface ModelEntry {
+  path: string;
+  name: string;
+  folder: string;
+  files: string[];
+  parts_found: number;
+  parts_total: number;
+  missing_parts: number[];
+  complete: boolean;
+  size_bytes: number;
+  quant: string | null;
+  is_mmproj: boolean;
+  info: GgufInfo | null;
+  info_error: string | null;
+  hint: ModelHint;
+}
+
+export interface Settings {
+  models_dir: string | null;
+  model_path: string | null;
 }
 
 export interface Suggestion {
@@ -80,6 +132,11 @@ export interface EngineProgress {
 }
 
 export const api = {
+  getSettings: () => invoke<Settings>("get_settings"),
+  listDrives: () => invoke<DriveInfo[]>("list_drives"),
+  scanModels: (dir: string) => invoke<ModelEntry[]>("scan_models", { dir }),
+  selectModel: (path: string | null) => invoke<Settings>("select_model", { path }),
+
   getHardware: () => invoke<HardwareInfo>("get_hardware"),
   suggestParams: (model?: ModelHint) => invoke<Suggestion>("suggest_params", { model }),
   getGpuUsage: () => invoke<GpuInfo[]>("get_gpu_usage"),
@@ -93,3 +150,4 @@ export const api = {
 };
 
 export const gb = (mb: number) => (mb / 1024).toFixed(1) + " Go";
+export const gbBytes = (b: number) => (b / 1024 ** 3).toFixed(1) + " Go";
