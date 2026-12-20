@@ -16,6 +16,9 @@ use crate::models::{hint_from, parse_quant, parse_split};
 
 pub const HF: &str = "https://huggingface.co";
 
+/// VRAM a MoE needs with its experts in RAM (attention, shared weights, buffers).
+const MOE_MIN_VRAM_MB: u64 = 3072;
+
 #[derive(Debug, thiserror::Error)]
 pub enum HubError {
     #[error("Hugging Face injoignable : {0}")]
@@ -121,10 +124,17 @@ pub struct Quant {
 }
 
 /// Files that are not a language model to run (vision projector, importance matrix,
-/// draft / MTP side models).
+/// LoRA adapters, draft / MTP side models).
 fn is_side_file(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
-    l.contains("mmproj") || l.contains("imatrix") || l.starts_with("mtp/") || l.contains("/mtp-") || l.contains("dflash")
+    let name = l.rsplit('/').next().unwrap_or(&l);
+    name.contains("mmproj")
+        || name.contains("imatrix")
+        || name.contains("lora")
+        || name.contains("adapter")
+        || name.starts_with("mtp-")
+        || name.contains("dflash")
+        || l.starts_with("mtp/")
 }
 
 fn group_quants(entries: Vec<TreeEntry>) -> Vec<Quant> {
@@ -140,18 +150,29 @@ fn group_quants(entries: Vec<TreeEntry>) -> Vec<Quant> {
         let rf = RemoteFile { path: e.path.clone(), size: e.size, sha256: e.lfs.map(|l| l.oid) };
         groups.entry((folder.into(), base.into(), total)).or_default().insert(idx, rf);
     }
-    let mut out: Vec<Quant> = groups
+    let mut found: Vec<(usize, Quant)> = groups
         .into_iter()
         .filter(|((_, _, total), parts)| parts.len() as u32 == *total) // incomplete uploads skipped
-        .map(|((_, base, _), parts)| {
+        .map(|((folder, base, _), parts)| {
             let files: Vec<RemoteFile> = parts.into_values().collect();
-            Quant {
+            let depth = if folder.is_empty() { 0 } else { folder.split('/').count() };
+            let q = Quant {
                 name: parse_quant(&base).unwrap_or(base),
                 size_bytes: files.iter().map(|f| f.size).sum(),
                 files,
-            }
+            };
+            (depth, q)
         })
         .collect();
+    // Same quant published twice (e.g. an older copy in a sub-folder): keep the one
+    // closest to the repository root, then the one in fewer files.
+    found.sort_by_key(|(depth, q)| (*depth, q.files.len()));
+    let mut out: Vec<Quant> = Vec::new();
+    for (_, q) in found {
+        if !out.iter().any(|o| o.name.eq_ignore_ascii_case(&q.name)) {
+            out.push(q);
+        }
+    }
     out.sort_by_key(|q| q.size_bytes);
     out
 }
@@ -208,6 +229,27 @@ pub struct QuantView {
     pub quant: Quant,
     pub fit: Fit,
     pub note: String,
+    /// Answer quality in plain words, from the quantization bits.
+    pub quality: &'static str,
+}
+
+/// Plain-language quality of a quantization (fewer bits: smaller, faster, less accurate).
+pub fn quality(name: &str) -> &'static str {
+    let u = name.to_ascii_uppercase();
+    let bits = |p: &str| u.contains(&format!("Q{p}"));
+    if bits("8") || u.contains("F16") || u.contains("F32") {
+        "Maximale"
+    } else if bits("6") {
+        "Excellente"
+    } else if bits("5") {
+        "Très bonne"
+    } else if bits("4") || u.contains("FP4") {
+        "Bonne"
+    } else if bits("3") {
+        "Correcte"
+    } else {
+        "Réduite"
+    }
 }
 
 /// Order of preference among quants that run well: the reference Q4 "UD" quants
@@ -235,17 +277,16 @@ pub fn rate(quants: Vec<Quant>, info: Option<&GgufInfo>, repo: &str, hw: &Hardwa
             let gb = |mb: u64| format!("{:.1} Go", mb as f64 / 1024.0);
             let (fit, note) = if size + kv + hw::suggest::COMPUTE_BUFFER_MB <= usable_vram {
                 (Fit::Gpu, format!("tient entièrement dans la VRAM ({} libres)", gb(usable_vram)))
-            } else if hint.is_moe
-                && size <= ram_room
-                && (size as f64 * hw::suggest::MOE_GPU_SHARE) as u64 + hw::suggest::COMPUTE_BUFFER_MB <= usable_vram.max(1)
-            {
+            } else if hint.is_moe && size <= ram_room && usable_vram >= MOE_MIN_VRAM_MB {
+                // --cpu-moe: every expert stays in RAM, the GPU only holds attention,
+                // shared weights and buffers (~2-3 GB whatever the quant).
                 (Fit::Good, "MoE : experts en RAM, attention sur le GPU — rapide".into())
             } else if size <= ram_room + usable_vram {
                 (Fit::Slow, "réparti entre VRAM et RAM — fonctionne, mais lentement".into())
             } else {
                 (Fit::TooBig, format!("trop gros pour {} de RAM + {} de VRAM", gb(hw.ram_total_mb), gb(usable_vram)))
             };
-            QuantView { quant: q, fit, note }
+            QuantView { quality: quality(&q.name), quant: q, fit, note }
         })
         .collect();
 
@@ -337,6 +378,34 @@ mod tests {
         let fit = |n: &str| views.iter().find(|v| v.quant.name == n).unwrap().fit;
         assert_eq!(fit("UD-Q4_K_M"), Fit::Good);
         assert_eq!(fit("BF16"), Fit::TooBig);
+    }
+
+    #[test]
+    fn lora_adapters_and_older_copies_are_ignored() {
+        let tree = vec![
+            entry("Qwen4-35B-A3B-Uncensored-LoRA.gguf", 107_287_392),
+            entry("Qwen4-35B-A3B-Uncensored-Repair-LoRA.gguf", 4_006_208),
+            entry("Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf", 24_496_398_624),
+            entry("Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00002-of-00002.gguf", 14_080_315_584),
+            entry("Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00001-of-00002.gguf", 11_619_170_592),
+            entry("Qwen4-35B-A3B-Uncensored-AD-IQ2_XXS-00002-of-00002.gguf", 11_520_258_240),
+            entry("recompute-20261205/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf", 38_576_714_432),
+            entry("recompute-20261205/Qwen4-35B-A3B-Uncensored-LoRA.gguf", 107_287_328),
+        ];
+        let q = group_quants(tree);
+        let names: Vec<&str> = q.iter().map(|q| q.name.as_str()).collect();
+        assert_eq!(names, ["IQ2_XXS", "Q4_K_M"]);
+        assert_eq!(q[1].files.len(), 2, "root copy kept");
+
+        // 5.6 GB of free VRAM (other apps running): a 36 GB MoE still runs well.
+        let mut hw = machine();
+        hw.gpus[0].vram_used_mb = 2300;
+        hw.gpus[0].vram_free_mb = 5892;
+        let info = GgufInfo { architecture: Some("qwen4exp".into()), ..Default::default() };
+        let (views, rec) = rate(q, Some(&info), "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", &hw);
+        assert_eq!(rec.as_deref(), Some("Q4_K_M"));
+        assert!(views.iter().all(|v| v.fit == Fit::Good), "{views:?}");
+        assert_eq!(views[1].quality, "Bonne");
     }
 
     #[test]

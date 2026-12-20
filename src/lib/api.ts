@@ -271,6 +271,7 @@ export interface QuantView {
   size_bytes: number;
   fit: Fit;
   note: string;
+  quality: string;
 }
 
 export interface RepoView {

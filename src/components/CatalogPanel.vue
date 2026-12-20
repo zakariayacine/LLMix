@@ -130,45 +130,63 @@ onUnmounted(() => unlisten?.());
       <button class="link" @click="repo = null">← Retour aux résultats</button>
       <h3>{{ repo.repo }}</h3>
       <p v-if="repo.info" class="muted small">
-        {{ repo.info.architecture ?? "?" }} · {{ repo.info.block_count ?? "?" }} couches
-        <template v-if="repo.info.expert_count && repo.info.expert_count > 1">
-          · MoE {{ repo.info.expert_used_count }}/{{ repo.info.expert_count }} experts</template
-        >
-        <template v-if="repo.has_mtp"> · couches MTP (décodage spéculatif)</template>
-        <template v-if="repo.info.context_length"> · contexte max {{ Math.round(repo.info.context_length / 1024) }}k</template>
+        <template v-if="repo.is_moe">Modèle MoE : rapide même avec peu de VRAM</template>
+        <template v-else>Modèle dense</template>
+        <template v-if="repo.has_mtp"> · génération accélérée (MTP)</template>
+        <template v-if="repo.info.context_length"> · jusqu'à {{ Math.round(repo.info.context_length / 1024) }}k tokens de contexte</template>
       </p>
-      <p v-else-if="repo.probe_error" class="muted small">{{ repo.probe_error }}</p>
 
       <div v-if="recommended" class="reco">
-        <div>
-          <strong>Recommandé pour ce PC : {{ recommended.name }}</strong> ({{ gbBytes(recommended.size_bytes) }})
-          <div class="muted small">{{ recommended.note }}. Les réglages seront calculés automatiquement.</div>
+        <div class="reco-text">
+          <div class="reco-label">Recommandé pour ce PC</div>
+          <div class="reco-name">{{ recommended.name }}</div>
+          <div class="facts">
+            <span>Qualité : <strong>{{ recommended.quality }}</strong></span>
+            <span>Vitesse : <span class="badge" :class="FIT[recommended.fit].cls">{{ FIT[recommended.fit].label }}</span></span>
+            <span>Taille : <strong>{{ gbBytes(recommended.size_bytes) }}</strong></span>
+          </div>
+          <div class="muted small">Le meilleur équilibre qualité / vitesse pour votre matériel. Les réglages sont calculés automatiquement.</div>
         </div>
-        <button class="primary" :disabled="dl?.running || !hasModelsDir" @click="download(recommended.name)">Télécharger</button>
+        <button class="primary big" :disabled="dl?.running || !hasModelsDir" @click="download(recommended.name)">
+          Télécharger
+        </button>
       </div>
       <p v-else class="warn-text">Aucune version de ce modèle ne tourne correctement sur ce PC.</p>
 
-      <table>
-        <thead>
-          <tr><th>Version</th><th>Taille</th><th>Sur ce PC</th><th></th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="q in repo.quants" :key="q.name" :class="{ rec: q.name === repo.recommended }">
-            <td>
-              {{ q.name }}
-              <span v-if="q.files.length > 1" class="muted small">({{ q.files.length }} fichiers)</span>
-            </td>
-            <td>{{ gbBytes(q.size_bytes) }}</td>
-            <td>
-              <span class="badge" :class="FIT[q.fit].cls">{{ FIT[q.fit].label }}</span>
-              <span class="muted small"> {{ q.note }}</span>
-            </td>
-            <td>
-              <button :disabled="dl?.running || q.fit === 'too_big' || !hasModelsDir" @click="download(q.name)">Télécharger</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <details :open="!recommended">
+        <summary>Choisir une autre version ({{ repo.quants.length }})</summary>
+        <p class="muted small explain">
+          Toutes les versions sont le même modèle, plus ou moins compressé. Plus gros = réponses un peu meilleures,
+          mais plus de mémoire et plus lent.
+        </p>
+        <table>
+          <thead>
+            <tr><th>Version</th><th>Qualité</th><th>Taille</th><th>Sur ce PC</th><th></th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="q in repo.quants" :key="q.name" :class="{ rec: q.name === repo.recommended }">
+              <td>
+                {{ q.name }}
+                <span v-if="q.name === repo.recommended" class="tag">recommandé</span>
+              </td>
+              <td>{{ q.quality }}</td>
+              <td>{{ gbBytes(q.size_bytes) }}</td>
+              <td>
+                <span class="badge" :class="FIT[q.fit].cls" :title="q.note">{{ FIT[q.fit].label }}</span>
+              </td>
+              <td>
+                <button :disabled="dl?.running || q.fit === 'too_big' || !hasModelsDir" @click="download(q.name)">Télécharger</button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="muted small explain">
+          <span class="badge ok">Très rapide</span> tout dans la carte graphique ·
+          <span class="badge ok">Rapide</span> MoE, experts en RAM ·
+          <span class="badge warn">Lent</span> réparti entre carte graphique et RAM ·
+          <span class="badge bad">Trop gros</span> ne tient pas en mémoire
+        </p>
+      </details>
     </div>
     <p v-if="error" class="error">{{ error }}</p>
   </section>
@@ -184,7 +202,15 @@ h3 { margin: 8px 0 2px; font-size: 1.05rem; }
 .repos { list-style: none; padding: 0; margin: 10px 0 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 8px; }
 .repo { width: 100%; text-align: left; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; }
 .repo-id { font-weight: 600; word-break: break-all; }
-.reco { display: flex; justify-content: space-between; align-items: center; gap: 16px; border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 8px; padding: 12px 14px; margin: 10px 0; }
+.reco { display: flex; justify-content: space-between; align-items: center; gap: 16px; border: 1px solid var(--accent); background: var(--accent-soft); border-radius: 10px; padding: 16px 18px; margin: 10px 0; }
+.reco-text { display: flex; flex-direction: column; gap: 6px; }
+.reco-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); font-weight: 600; }
+.reco-name { font-size: 1.25rem; font-weight: 600; }
+.facts { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.9rem; }
+.big { font-size: 1rem; padding: 10px 26px; }
+details summary { cursor: pointer; color: var(--muted); }
+.explain { margin: 8px 0; }
+.tag { font-size: 0.72rem; color: var(--accent); border: 1px solid var(--accent); border-radius: 6px; padding: 0 5px; margin-left: 6px; }
 table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th { text-align: left; color: var(--muted); font-weight: 500; font-size: 0.8rem; padding: 4px 6px; }
 td { padding: 6px; border-top: 1px solid var(--border); }
