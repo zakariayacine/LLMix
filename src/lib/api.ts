@@ -221,6 +221,7 @@ export interface GatewayConfig {
   port: number;
   lan: boolean;
   max_queue: number;
+  local_no_auth: boolean;
 }
 
 export interface GatewayStatus {
@@ -232,6 +233,7 @@ export interface GatewayStatus {
   queued: number;
   served: number;
   rejected: number;
+  active_keys: number;
 }
 
 export const api = {

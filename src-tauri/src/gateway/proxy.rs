@@ -2,11 +2,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -14,10 +14,13 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::queue::ModelQueue;
+use crate::keys::{now_ms, AuthError, AuthKey, KeyStore, LimitError, UsageRecord};
 use crate::process::Upstream;
 
 /// Request bodies above this size are refused (long prompts are a few MB at most).
 const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Non-streamed responses are kept up to this size to read their token usage.
+const MAX_JSON_SCAN: usize = 8 * 1024 * 1024;
 
 pub trait UpstreamSource: Send + Sync + 'static {
     fn upstream(&self) -> Upstream;
@@ -33,15 +36,22 @@ pub struct AppState {
     pub upstream: Arc<dyn UpstreamSource>,
     pub queue: Arc<ModelQueue>,
     pub http: reqwest::Client,
+    pub keys: Arc<KeyStore>,
+    /// Accept requests from this machine without a key.
+    pub local_no_auth: bool,
 }
 
 /// OpenAI-style error body.
 pub fn error(status: StatusCode, kind: &str, message: impl Into<String>) -> Response {
-    let body = json!({ "error": { "message": message.into(), "type": kind, "code": status.as_u16() } });
+    error_code(status, kind, status.as_u16().to_string(), message)
+}
+
+fn error_code(status: StatusCode, kind: &str, code: impl Into<String>, message: impl Into<String>) -> Response {
+    let body = json!({ "error": { "message": message.into(), "type": kind, "code": code.into() } });
     (status, Json(body)).into_response()
 }
 
-fn with_retry_after(mut r: Response, secs: u32) -> Response {
+fn with_retry_after(mut r: Response, secs: u64) -> Response {
     r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(secs));
     r
 }
@@ -57,19 +67,33 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Until API keys exist (step 8), only this machine may call the API, even when
-/// the gateway listens on the local network.
-fn allowed(addr: &SocketAddr) -> bool {
+fn is_loopback(addr: &SocketAddr) -> bool {
     let ip = addr.ip();
     ip.is_loopback() || ip.to_canonical().is_loopback()
 }
 
-fn forbidden() -> Response {
-    error(
-        StatusCode::FORBIDDEN,
-        "permission_error",
-        "Remote access requires an API key; none is configured on this LLMix gateway.",
-    )
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = v.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+}
+
+fn unauthorized(message: &str) -> Response {
+    error_code(StatusCode::UNAUTHORIZED, "invalid_request_error", "invalid_api_key", message)
+}
+
+/// `Ok(None)`: local request accepted without a key.
+fn authorize(st: &AppState, addr: &SocketAddr, headers: &HeaderMap) -> Result<Option<AuthKey>, Response> {
+    match bearer(headers) {
+        Some(token) => match st.keys.authenticate(token) {
+            Ok(k) => Ok(Some(k)),
+            Err(AuthError::Invalid) => Err(unauthorized("Incorrect API key provided.")),
+            Err(AuthError::Revoked) => Err(unauthorized("This API key has been revoked.")),
+            Err(AuthError::Expired) => Err(unauthorized("This API key has expired.")),
+        },
+        None if st.local_no_auth && is_loopback(addr) => Ok(None),
+        None => Err(unauthorized("Missing API key. Send it as 'Authorization: Bearer llx-...'.")),
+    }
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
@@ -81,9 +105,13 @@ async fn health(State(st): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({ "status": "ok", "model": model }))
 }
 
-async fn models(State(st): State<Arc<AppState>>, ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Response {
-    if !allowed(&addr) {
-        return forbidden();
+async fn models(
+    State(st): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(r) = authorize(&st, &addr, &headers) {
+        return r;
     }
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let data: Vec<Value> = match st.upstream.upstream() {
@@ -110,37 +138,155 @@ fn unavailable(up: &Upstream) -> Option<Response> {
     }
 }
 
+/// Token counts from a response object: `usage` (OpenAI) or llama.cpp `timings`
+/// (streamed chat completions only carry the latter).
+fn extract_usage(v: &Value) -> Option<(u64, u64)> {
+    if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+        return Some((u["prompt_tokens"].as_u64()?, u["completion_tokens"].as_u64()?));
+    }
+    let t = v.get("timings")?;
+    let prompt = t["prompt_n"].as_u64()? + t["cache_n"].as_u64().unwrap_or(0);
+    Some((prompt, t["predicted_n"].as_u64()?))
+}
+
+/// Writes one usage row when dropped: after the response ends, or when the client goes away.
+struct Tracker {
+    keys: Arc<KeyStore>,
+    rec: UsageRecord,
+    start: Instant,
+    /// SSE: incomplete last line. JSON: whole body (bounded).
+    buf: Vec<u8>,
+    /// Streamed content chunks: completion estimate if the stream is cut before the end.
+    deltas: u64,
+}
+
+impl Tracker {
+    fn observe(&mut self, chunk: &[u8]) {
+        if !self.rec.stream {
+            if self.buf.len() + chunk.len() <= MAX_JSON_SCAN {
+                self.buf.extend_from_slice(chunk);
+            }
+            return;
+        }
+        self.buf.extend_from_slice(chunk);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            self.observe_sse_line(&line);
+        }
+    }
+
+    fn observe_sse_line(&mut self, line: &[u8]) {
+        let Some(data) = line.strip_prefix(b"data: ") else { return };
+        let text = String::from_utf8_lossy(data);
+        if text.contains("\"usage\"") || text.contains("\"timings\"") {
+            if let Some((p, c)) = serde_json::from_str::<Value>(text.trim()).ok().as_ref().and_then(extract_usage) {
+                self.rec.prompt_tokens = Some(p);
+                self.rec.completion_tokens = Some(c);
+            }
+        } else if (text.contains("\"content\":\"") && !text.contains("\"content\":\"\""))
+            || (text.contains("\"text\":\"") && !text.contains("\"text\":\"\""))
+        {
+            self.deltas += 1;
+        }
+    }
+}
+
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        if !self.rec.stream
+            && !self.buf.is_empty()
+            && let Some((p, c)) = serde_json::from_slice::<Value>(&self.buf).ok().as_ref().and_then(extract_usage)
+        {
+            self.rec.prompt_tokens = Some(p);
+            self.rec.completion_tokens = Some(c);
+        }
+        if self.rec.completion_tokens.is_none() && self.deltas > 0 {
+            self.rec.completion_tokens = Some(self.deltas);
+        }
+        self.rec.duration_ms = self.start.elapsed().as_millis() as u64;
+        self.keys.log(&self.rec);
+    }
+}
+
 async fn completions(
     State(st): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     uri: Uri,
     body: Bytes,
 ) -> Response {
-    if !allowed(&addr) {
-        return forbidden();
+    let start = Instant::now();
+    let key = match authorize(&st, &addr, &headers) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let mut t = Tracker {
+        keys: Arc::clone(&st.keys),
+        rec: UsageRecord {
+            ts: now_ms(),
+            key_id: key.as_ref().map(|k| k.id),
+            endpoint: uri.path().to_string(),
+            client: addr.ip().to_canonical().to_string(),
+            ..Default::default()
+        },
+        start,
+        buf: Vec::new(),
+        deltas: 0,
+    };
+    // Every return below logs one usage row (Tracker::drop) with this status.
+    macro_rules! fail {
+        ($resp:expr) => {{
+            let r: Response = $resp;
+            t.rec.status = r.status().as_u16();
+            return r;
+        }};
     }
+
+    if let Some(k) = &key {
+        match st.keys.check_limits(k) {
+            Ok(()) => {}
+            Err(LimitError::Rpm { retry_after_s }) => fail!(with_retry_after(
+                error_code(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    "rate_limit_exceeded",
+                    "Rate limit reached for this API key (requests per minute).",
+                ),
+                retry_after_s
+            )),
+            Err(LimitError::DailyTokens) => fail!(error_code(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "insufficient_quota",
+                "Token quota for the last 24 hours exhausted for this API key.",
+            )),
+        }
+    }
+
     let Ok(mut req) = serde_json::from_slice::<Value>(&body) else {
-        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be valid JSON.");
+        fail!(error(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be valid JSON."));
     };
     if !req.is_object() {
-        return error(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be a JSON object.");
+        fail!(error(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be a JSON object."));
     }
+    t.rec.stream = req["stream"] == Value::Bool(true);
     if let Some(r) = unavailable(&st.upstream.upstream()) {
-        return r;
+        fail!(r);
     }
 
     // One model request at a time.
     let Ok(slot) = st.queue.acquire().await else {
-        return with_retry_after(
+        fail!(with_retry_after(
             error(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "Too many requests waiting, retry later."),
-            2,
-        );
+            2
+        ));
     };
+    t.rec.wait_ms = start.elapsed().as_millis() as u64;
 
     // The server may have stopped while we waited.
     let up = st.upstream.upstream();
     if let Some(r) = unavailable(&up) {
-        return r;
+        fail!(r);
     }
     let Upstream::Ready { port, model } = up else { unreachable!() };
 
@@ -150,22 +296,26 @@ async fn completions(
     let url = format!("http://127.0.0.1:{port}{}", uri.path());
     let upstream = match st.http.post(url).json(&req).send().await {
         Ok(r) => r,
-        Err(e) => {
-            return error(StatusCode::BAD_GATEWAY, "server_error", format!("llama-server unreachable: {e}"));
-        }
+        Err(e) => fail!(error(StatusCode::BAD_GATEWAY, "server_error", format!("llama-server unreachable: {e}"))),
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    t.rec.status = status.as_u16();
     let content_type = upstream.headers().get(reqwest::header::CONTENT_TYPE).cloned();
     let is_sse = content_type
         .as_ref()
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/event-stream"));
+    t.rec.stream = is_sse;
 
-    // The slot is released when the body stream is dropped: end of response or client gone
-    // (dropping the upstream stream also makes llama-server cancel the generation).
+    // The slot and tracker live as long as the body stream: released (and usage logged)
+    // when the response ends or the client disconnects. Dropping the upstream stream
+    // also makes llama-server cancel the generation.
     let stream = upstream.bytes_stream().map(move |chunk| {
         let _ = &slot;
+        if let Ok(c) = &chunk {
+            t.observe(c);
+        }
         chunk
     });
 
@@ -185,6 +335,7 @@ async fn completions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{KeyParams, UsageQuery};
     use std::sync::Mutex;
     use std::time::Duration;
 
@@ -195,16 +346,22 @@ mod tests {
         }
     }
 
-    /// Fake llama-server: echoes the model name; streams 3 SSE events slowly.
+    /// Fake llama-server: echoes the model name; streams 3 SSE events slowly then a
+    /// final chunk with llama.cpp timings, like the real chat endpoint.
     async fn fake_llama() -> u16 {
         async fn chat(Json(v): Json<Value>) -> Response {
             if v["stream"] == json!(true) {
                 let model = v["model"].as_str().unwrap().to_string();
-                let s = futures_util::stream::iter(0..3).then(move |i| {
+                let s = futures_util::stream::iter(0..4).then(move |i| {
                     let model = model.clone();
                     async move {
                         tokio::time::sleep(Duration::from_millis(100)).await;
-                        Ok::<_, std::io::Error>(Bytes::from(format!("data: {{\"i\":{i},\"model\":\"{model}\"}}\n\n")))
+                        let line = if i < 3 {
+                            format!("data: {{\"i\":{i},\"model\":\"{model}\",\"choices\":[{{\"delta\":{{\"content\":\"t{i}\"}}}}]}}\n\n")
+                        } else {
+                            "data: {\"choices\":[],\"timings\":{\"cache_n\":2,\"prompt_n\":5,\"predicted_n\":3}}\n\ndata: [DONE]\n\n".to_string()
+                        };
+                        Ok::<_, std::io::Error>(Bytes::from(line))
                     }
                 });
                 let mut r = Response::new(Body::from_stream(s));
@@ -212,7 +369,8 @@ mod tests {
                 r
             } else {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                Json(json!({ "model": v["model"], "choices": [] })).into_response()
+                Json(json!({ "model": v["model"], "choices": [], "usage": {"prompt_tokens": 11, "completion_tokens": 22} }))
+                    .into_response()
             }
         }
         let app = Router::new().route("/v1/chat/completions", post(chat));
@@ -222,30 +380,60 @@ mod tests {
         port
     }
 
-    async fn gateway(up: Upstream, max_waiting: usize) -> (String, Arc<Fake>) {
+    struct Gw {
+        base: String,
+        fake: Arc<Fake>,
+        keys: Arc<KeyStore>,
+        secret: String,
+    }
+
+    impl Gw {
+        fn post(&self, path: &str, body: Value) -> reqwest::RequestBuilder {
+            reqwest::Client::new().post(format!("{}{path}", self.base)).bearer_auth(&self.secret).json(&body)
+        }
+    }
+
+    async fn gateway(up: Upstream, max_waiting: usize, key: KeyParams, local_no_auth: bool) -> Gw {
         let fake = Arc::new(Fake(Mutex::new(up)));
+        let keys = Arc::new(KeyStore::in_memory());
+        let secret = keys.create(key).unwrap().secret;
         let st = Arc::new(AppState {
             upstream: fake.clone(),
             queue: ModelQueue::new(max_waiting),
             http: reqwest::Client::new(),
+            keys: Arc::clone(&keys),
+            local_no_auth,
         });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
             axum::serve(l, router(st).into_make_service_with_connect_info::<SocketAddr>()).await.unwrap()
         });
-        (base, fake)
+        Gw { base, fake, keys, secret }
+    }
+
+    fn key(name: &str) -> KeyParams {
+        KeyParams { name: name.into(), ..Default::default() }
+    }
+
+    async fn wait_usage(keys: &KeyStore, n: usize) -> Vec<crate::keys::UsageRow> {
+        for _ in 0..50 {
+            let rows = keys.usage(&UsageQuery::default()).unwrap();
+            if rows.len() >= n {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("usage rows not written");
     }
 
     #[tokio::test]
-    async fn proxies_rewrites_model_and_streams() {
+    async fn proxies_rewrites_model_streams_and_logs_usage() {
         let port = fake_llama().await;
-        let (base, _) = gateway(Upstream::Ready { port, model: "local".into() }, 8).await;
-        let c = reqwest::Client::new();
+        let g = gateway(Upstream::Ready { port, model: "local".into() }, 8, key("k"), false).await;
 
-        let r: Value = c
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&json!({ "model": "gpt-4o", "messages": [] }))
+        let r: Value = g
+            .post("/v1/chat/completions", json!({ "model": "gpt-4o", "messages": [] }))
             .send()
             .await
             .unwrap()
@@ -254,48 +442,120 @@ mod tests {
             .unwrap();
         assert_eq!(r["model"], "local");
 
-        let r = c
-            .post(format!("{base}/v1/chat/completions"))
-            .json(&json!({ "stream": true, "messages": [] }))
-            .send()
-            .await
-            .unwrap();
+        let r = g.post("/v1/chat/completions", json!({ "stream": true, "messages": [] })).send().await.unwrap();
         assert_eq!(r.headers()["content-type"], "text/event-stream");
         // chunks arrive progressively, not all at once at the end
         let mut s = r.bytes_stream();
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let first = s.next().await.unwrap().unwrap();
         assert!(t0.elapsed() < Duration::from_millis(250), "first chunk buffered");
         assert!(String::from_utf8_lossy(&first).contains("\"i\":0"));
-        let mut rest = Vec::new();
         while let Some(c) = s.next().await {
-            rest.extend_from_slice(&c.unwrap());
+            c.unwrap();
         }
-        assert!(String::from_utf8_lossy(&rest).contains("\"i\":2"));
 
-        let m: Value = c.get(format!("{base}/v1/models")).send().await.unwrap().json().await.unwrap();
+        let rows = wait_usage(&g.keys, 2).await;
+        let (stream, json) = (&rows[0].record, &rows[1].record);
+        assert!(stream.stream && !json.stream);
+        assert_eq!((json.prompt_tokens, json.completion_tokens), (Some(11), Some(22)));
+        // prompt = prompt_n + cache_n from llama.cpp timings
+        assert_eq!((stream.prompt_tokens, stream.completion_tokens), (Some(7), Some(3)));
+        assert_eq!(rows[0].key_name.as_deref(), Some("k"));
+        assert!(json.duration_ms >= 200);
+        assert_eq!(json.client, "127.0.0.1");
+
+        let m: Value = reqwest::Client::new()
+            .get(format!("{}/v1/models", g.base))
+            .bearer_auth(&g.secret)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         assert_eq!(m["data"][0]["id"], "local");
+    }
+
+    #[tokio::test]
+    async fn cut_stream_counts_received_chunks() {
+        let port = fake_llama().await;
+        let g = gateway(Upstream::Ready { port, model: "m".into() }, 8, key("k"), false).await;
+        let r = g.post("/v1/chat/completions", json!({ "stream": true })).send().await.unwrap();
+        let mut s = r.bytes_stream();
+        s.next().await.unwrap().unwrap();
+        s.next().await.unwrap().unwrap();
+        drop(s); // client disconnects after 2 tokens
+        let rows = wait_usage(&g.keys, 1).await;
+        let c = rows[0].record.completion_tokens.unwrap();
+        assert!((2..=3).contains(&c), "{c}");
+    }
+
+    #[tokio::test]
+    async fn auth_is_required_unless_local_exemption() {
+        let g = gateway(Upstream::Down, 8, key("k"), false).await;
+        let c = reqwest::Client::new();
+        let url = format!("{}/v1/chat/completions", g.base);
+
+        let r = c.post(&url).json(&json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "invalid_api_key");
+        let r = c.post(&url).bearer_auth("llx-wrong").json(&json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        assert_eq!(c.get(format!("{}/v1/models", g.base)).send().await.unwrap().status(), 401);
+        // /health stays open (no information beyond the model state)
+        assert_eq!(c.get(format!("{}/health", g.base)).send().await.unwrap().status(), 200);
+
+        let id = g.keys.list().unwrap()[0].id;
+        g.keys.revoke(id).unwrap();
+        let r = c.post(&url).bearer_auth(&g.secret).json(&json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        let v: Value = r.json().await.unwrap();
+        assert!(v["error"]["message"].as_str().unwrap().contains("revoked"));
+        // rejected keys are not logged
+        assert!(g.keys.usage(&UsageQuery::default()).unwrap().is_empty());
+
+        let open = gateway(Upstream::Down, 8, key("k"), true).await;
+        let r = c.post(format!("{}/v1/chat/completions", open.base)).json(&json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 503, "loopback without key accepted when exempted");
+    }
+
+    #[tokio::test]
+    async fn per_key_rate_limit() {
+        let port = fake_llama().await;
+        let g = gateway(Upstream::Ready { port, model: "m".into() }, 8, KeyParams { rpm: Some(2), ..key("k") }, false)
+            .await;
+        for _ in 0..2 {
+            assert_eq!(g.post("/v1/chat/completions", json!({})).send().await.unwrap().status(), 200);
+        }
+        let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 429);
+        assert!(r.headers().contains_key("retry-after"));
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "rate_limit_exceeded");
+        let rows = wait_usage(&g.keys, 3).await;
+        assert_eq!(rows[0].record.status, 429);
     }
 
     #[tokio::test]
     async fn queue_serializes_and_rejects_overflow() {
         let port = fake_llama().await;
-        let (base, _) = gateway(Upstream::Ready { port, model: "m".into() }, 1).await;
-        let send = || {
-            let url = format!("{base}/v1/chat/completions");
+        let g = gateway(Upstream::Ready { port, model: "m".into() }, 1, key("k"), false).await;
+        let send = |g: &Gw| {
+            let req = g.post("/v1/chat/completions", json!({"messages": []}));
             tokio::spawn(async move {
-                let r = reqwest::Client::new().post(url).json(&json!({"messages": []})).send().await.unwrap();
+                let r = req.send().await.unwrap();
                 let status = r.status().as_u16();
                 let _ = r.bytes().await;
-                (status, std::time::Instant::now())
+                (status, Instant::now())
             })
         };
-        let t0 = std::time::Instant::now();
-        let a = send();
+        let t0 = Instant::now();
+        let a = send(&g);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let b = send();
+        let b = send(&g);
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let c = send();
+        let c = send(&g);
         let (sa, ta) = a.await.unwrap();
         let (sb, tb) = b.await.unwrap();
         let (sc, _) = c.await.unwrap();
@@ -303,35 +563,51 @@ mod tests {
         // b waited for a: two 200 ms requests in sequence
         assert!(tb.duration_since(t0) >= Duration::from_millis(390), "{:?}", tb.duration_since(t0));
         assert!(ta < tb);
+        let rows = wait_usage(&g.keys, 3).await;
+        assert!(rows.iter().any(|r| r.record.wait_ms >= 150), "queue wait recorded");
     }
 
     #[tokio::test]
     async fn errors_are_openai_shaped() {
-        let (base, fake) = gateway(Upstream::Down, 8).await;
-        let c = reqwest::Client::new();
-        let url = format!("{base}/v1/chat/completions");
-
-        let r = c.post(&url).json(&json!({})).send().await.unwrap();
+        let g = gateway(Upstream::Down, 8, key("k"), false).await;
+        let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
         assert_eq!(r.status(), 503);
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error"]["type"], "server_error");
 
-        *fake.0.lock().unwrap() = Upstream::Loading { model: "m".into() };
-        let r = c.post(&url).json(&json!({})).send().await.unwrap();
+        *g.fake.0.lock().unwrap() = Upstream::Loading { model: "m".into() };
+        let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
         assert_eq!(r.status(), 503);
         assert_eq!(r.headers()["retry-after"], "5");
 
-        let r = c.post(&url).body("not json").send().await.unwrap();
+        let r = reqwest::Client::new()
+            .post(format!("{}/v1/chat/completions", g.base))
+            .bearer_auth(&g.secret)
+            .body("not json")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(r.status(), 400);
-        let r = c.get(format!("{base}/v1/nope")).send().await.unwrap();
+        let r = reqwest::get(format!("{}/v1/nope", g.base)).await.unwrap();
         assert_eq!(r.status(), 404);
     }
 
     #[test]
-    fn only_loopback_is_allowed_without_keys() {
-        assert!(allowed(&"127.0.0.1:1".parse().unwrap()));
-        assert!(allowed(&"[::1]:1".parse().unwrap()));
-        assert!(allowed(&"[::ffff:127.0.0.1]:1".parse().unwrap()));
-        assert!(!allowed(&"192.168.1.20:1".parse().unwrap()));
+    fn bearer_parsing_and_loopback() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("bearer  llx-abc "));
+        assert_eq!(bearer(&h), Some("llx-abc"));
+        h.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic Zm9v"));
+        assert_eq!(bearer(&h), None);
+        assert!(is_loopback(&"[::ffff:127.0.0.1]:1".parse().unwrap()));
+        assert!(!is_loopback(&"192.168.1.20:1".parse().unwrap()));
+    }
+
+    #[test]
+    fn usage_extraction() {
+        assert_eq!(extract_usage(&json!({"usage": {"prompt_tokens": 1, "completion_tokens": 2}})), Some((1, 2)));
+        assert_eq!(extract_usage(&json!({"timings": {"prompt_n": 1, "cache_n": 4, "predicted_n": 2}})), Some((5, 2)));
+        assert_eq!(extract_usage(&json!({"choices": []})), None);
+        assert_eq!(extract_usage(&json!({"usage": null, "timings": {"prompt_n": 1, "predicted_n": 2}})), Some((1, 2)));
     }
 }

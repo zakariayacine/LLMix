@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use proxy::UpstreamSource;
+use crate::keys::KeyStore;
 use proxy::AppState;
 use queue::ModelQueue;
 
@@ -23,11 +24,13 @@ pub struct GatewayConfig {
     pub lan: bool,
     /// Requests allowed to wait while one is running; beyond that: HTTP 429.
     pub max_queue: usize,
+    /// Accept requests coming from this machine without an API key.
+    pub local_no_auth: bool,
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { port: 8080, lan: false, max_queue: 8 }
+        Self { port: 8080, lan: false, max_queue: 8, local_no_auth: false }
     }
 }
 
@@ -54,6 +57,8 @@ pub struct GatewayStatus {
     pub queued: usize,
     pub served: u64,
     pub rejected: u64,
+    /// Usable API keys (not revoked nor expired).
+    pub active_keys: u64,
 }
 
 struct Inner {
@@ -70,6 +75,7 @@ struct Running {
 
 pub struct Gateway {
     upstream: Arc<dyn UpstreamSource>,
+    keys: Arc<KeyStore>,
     http: reqwest::Client,
     state: Mutex<Inner>,
 }
@@ -83,7 +89,7 @@ fn lan_ip() -> Option<IpAddr> {
 }
 
 impl Gateway {
-    pub fn new(upstream: Arc<dyn UpstreamSource>) -> Arc<Self> {
+    pub fn new(upstream: Arc<dyn UpstreamSource>, keys: Arc<KeyStore>) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(30))
@@ -91,7 +97,7 @@ impl Gateway {
             .expect("http client");
         let cfg = GatewayConfig::default();
         let queue = ModelQueue::new(cfg.max_queue);
-        Arc::new(Self { upstream, http, state: Mutex::new(Inner { cfg, running: None, error: None, queue }) })
+        Arc::new(Self { upstream, keys, http, state: Mutex::new(Inner { cfg, running: None, error: None, queue }) })
     }
 
     pub fn status(&self) -> GatewayStatus {
@@ -112,6 +118,7 @@ impl Gateway {
             queued: queue.waiting(),
             served: queue.served.load(Ordering::Relaxed),
             rejected: queue.rejected.load(Ordering::Relaxed),
+            active_keys: self.keys.count_active(),
         }
     }
 
@@ -131,6 +138,8 @@ impl Gateway {
                     upstream: Arc::clone(&self.upstream),
                     queue: Arc::clone(&queue),
                     http: self.http.clone(),
+                    keys: Arc::clone(&self.keys),
+                    local_no_auth: cfg.local_no_auth,
                 }));
                 let (tx, rx) = oneshot::channel::<()>();
                 let task = tokio::spawn(async move {
@@ -195,7 +204,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_restart_and_port_conflict() {
-        let g = Gateway::new(Arc::new(Down));
+        let g = Gateway::new(Arc::new(Down), Arc::new(KeyStore::in_memory()));
         let port = free_port();
         let st = g.apply(GatewayConfig { port, ..Default::default() }).await;
         assert!(st.running, "{:?}", st.error);
@@ -205,7 +214,7 @@ mod tests {
         assert_eq!(h["model"], "stopped");
 
         // a second gateway on the same port fails with a clear message
-        let g2 = Gateway::new(Arc::new(Down));
+        let g2 = Gateway::new(Arc::new(Down), Arc::new(KeyStore::in_memory()));
         let st2 = g2.apply(GatewayConfig { port, ..Default::default() }).await;
         assert!(!st2.running);
         assert!(st2.error.unwrap().contains("déjà utilisé"));
@@ -222,7 +231,7 @@ mod tests {
     #[test]
     fn config_defaults_and_checks() {
         let c: GatewayConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(c, GatewayConfig { port: 8080, lan: false, max_queue: 8 });
+        assert_eq!(c, GatewayConfig { port: 8080, lan: false, max_queue: 8, local_no_auth: false });
         assert!(GatewayConfig { port: 0, ..c.clone() }.check().is_err());
         assert!(c.check().is_ok());
     }

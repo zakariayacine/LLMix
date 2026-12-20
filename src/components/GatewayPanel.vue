@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, type GatewayConfig, type GatewayStatus } from "../lib/api";
 
 const status = ref<GatewayStatus | null>(null);
-const form = ref<GatewayConfig>({ port: 8080, lan: false, max_queue: 8 });
+const form = ref<GatewayConfig>({ port: 8080, lan: false, max_queue: 8, local_no_auth: false });
 const busy = ref(false);
 const error = ref("");
 const copied = ref("");
@@ -12,7 +12,7 @@ const dirty = computed(() => !!status.value && JSON.stringify(form.value) !== JS
 const base = computed(() => status.value?.urls[0] ?? `http://127.0.0.1:${form.value.port}/v1`);
 const curl = computed(
   () =>
-    `curl ${base.value}/chat/completions -H "Content-Type: application/json" ` +
+    `curl ${base.value}/chat/completions -H "Authorization: Bearer llx-VOTRE_CLE" -H "Content-Type: application/json" ` +
     `-d "{\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"Bonjour\\"}]}"`,
 );
 
@@ -94,11 +94,21 @@ onUnmounted(() => clearInterval(timer));
         <input v-model="form.lan" type="checkbox" />
         <span>Écouter sur le réseau local</span>
       </label>
+      <label class="field check" title="Pratique pour tester ; les autres machines doivent toujours fournir une clé.">
+        <input v-model="form.local_no_auth" type="checkbox" />
+        <span>Sans clé depuis cette machine</span>
+      </label>
       <button class="primary" :disabled="busy || !dirty" @click="apply">Appliquer</button>
     </div>
+    <p v-if="status && !status.active_keys && !status.config.local_no_auth" class="warn small">
+      Aucune clé API active : toutes les requêtes sont refusées (401). Créez une clé ci-dessous.
+    </p>
     <p v-if="form.lan" class="warn small">
-      Windows peut demander d'autoriser LLMix dans le pare-feu. Tant qu'aucune clé API n'existe, les autres machines
-      reçoivent une erreur 403 : seule cette machine peut appeler l'API.
+      Windows peut demander d'autoriser LLMix dans le pare-feu. Toute machine du réseau pourra appeler l'API avec une
+      clé valide.
+    </p>
+    <p v-if="form.local_no_auth" class="warn small">
+      Les programmes de cette machine peuvent appeler l'API sans clé (requêtes journalisées « sans clé »).
     </p>
     <p class="muted small">
       Une seule requête modèle est traitée à la fois ; les suivantes attendent leur tour, et au-delà de la limite la

@@ -4,7 +4,14 @@ import HardwarePanel from "./components/HardwarePanel.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
 import ProfilesPanel from "./components/ProfilesPanel.vue";
 import ServerPanel from "./components/ServerPanel.vue";
+import { ref } from "vue";
 import GatewayPanel from "./components/GatewayPanel.vue";
+import KeysPanel from "./components/KeysPanel.vue";
+import UsagePanel from "./components/UsagePanel.vue";
+import { desktopKeysApi } from "./lib/keys-api";
+
+const usage = ref<InstanceType<typeof UsagePanel> | null>(null);
+const keys = ref<InstanceType<typeof KeysPanel> | null>(null);
 </script>
 
 <template>
@@ -12,6 +19,8 @@ import GatewayPanel from "./components/GatewayPanel.vue";
     <h1>LLMix</h1>
     <ServerPanel />
     <GatewayPanel />
+    <KeysPanel ref="keys" :api="desktopKeysApi" @changed="usage?.load()" />
+    <UsagePanel ref="usage" :api="desktopKeysApi" @refreshed="keys?.load()" />
     <HardwarePanel />
     <ModelsPanel />
     <ProfilesPanel />

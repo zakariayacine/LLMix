@@ -2,6 +2,7 @@ mod commands;
 mod engine;
 mod gateway;
 mod hw;
+mod keys;
 mod models;
 mod process;
 mod profiles;
@@ -11,6 +12,7 @@ use std::sync::Arc;
 
 use engine::EngineManager;
 use gateway::Gateway;
+use keys::KeyStore;
 use process::{Event, ServerManager};
 use settings::SettingsStore;
 use tauri::{Emitter, Manager, RunEvent};
@@ -37,7 +39,10 @@ pub fn run() {
             app.manage(Arc::clone(&server));
 
             // The gateway listens from startup (idle cost: one socket).
-            let gateway = Gateway::new(server);
+            let db = app.path().app_local_data_dir()?.join("llmix.db");
+            let keys = Arc::new(KeyStore::open(&db).map_err(|e| format!("base {}: {e}", db.display()))?);
+            app.manage(Arc::clone(&keys));
+            let gateway = Gateway::new(server, keys);
             let cfg = app.state::<Arc<SettingsStore>>().get().gateway;
             let g = Arc::clone(&gateway);
             tauri::async_runtime::spawn(async move { g.apply(cfg).await });
@@ -71,6 +76,12 @@ pub fn run() {
             server::server_stats,
             commands::gateway::gateway_status,
             commands::gateway::gateway_apply,
+            commands::keys::keys_list,
+            commands::keys::key_create,
+            commands::keys::key_update,
+            commands::keys::key_revoke,
+            commands::keys::key_delete,
+            commands::keys::usage_list,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
