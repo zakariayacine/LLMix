@@ -55,6 +55,7 @@ export interface GgufInfo {
   expert_used_count: number | null;
   full_attention_interval: number | null;
   split_count: number | null;
+  nextn_predict_layers: number | null;
 }
 
 export interface ModelEntry {
@@ -255,6 +256,48 @@ export interface AutoView {
   command_line: string;
 }
 
+export interface RepoSummary {
+  id: string;
+  downloads: number;
+  likes: number;
+  last_modified: string | null;
+}
+
+export type Fit = "gpu" | "good" | "slow" | "too_big";
+
+export interface QuantView {
+  name: string;
+  files: { path: string; size: number; sha256: string | null }[];
+  size_bytes: number;
+  fit: Fit;
+  note: string;
+}
+
+export interface RepoView {
+  repo: string;
+  info: GgufInfo | null;
+  probe_error: string | null;
+  quants: QuantView[];
+  recommended: string | null;
+  is_moe: boolean;
+  has_mtp: boolean;
+}
+
+export interface DlStatus {
+  repo: string | null;
+  quant: string | null;
+  stage: "" | "downloading" | "verifying" | "done" | "error" | "cancelled";
+  file: string | null;
+  file_index: number;
+  file_count: number;
+  done_bytes: number;
+  total_bytes: number;
+  bytes_per_s: number;
+  running: boolean;
+  error: string | null;
+  model_path: string | null;
+}
+
 export interface PreloadStatus {
   model: string | null;
   done_bytes: number;
@@ -303,6 +346,11 @@ export interface BenchProgress {
 }
 
 export const api = {
+  hubSearch: (query: string) => invoke<RepoSummary[]>("hub_search", { query }),
+  hubRepo: (repo: string) => invoke<RepoView>("hub_repo", { repo }),
+  hubDownload: (repo: string, quant: string) => invoke<DlStatus>("hub_download", { repo, quant }),
+  hubCancel: () => invoke<void>("hub_cancel"),
+  hubStatus: () => invoke<DlStatus>("hub_status"),
   autoSettings: () => invoke<AutoView>("auto_settings"),
   preloadStatus: () => invoke<PreloadStatus>("preload_status"),
   benchStart: (req: BenchRequest) => invoke<void>("bench_start", { req }),

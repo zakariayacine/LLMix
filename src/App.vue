@@ -8,6 +8,7 @@ import HardwarePanel from "./components/HardwarePanel.vue";
 import HomeView from "./components/HomeView.vue";
 import KeysView from "./components/KeysView.vue";
 import ModelsPanel from "./components/ModelsPanel.vue";
+import CatalogPanel from "./components/CatalogPanel.vue";
 import NavIcon from "./components/NavIcon.vue";
 import PrefsPanel from "./components/PrefsPanel.vue";
 import ProfilesPanel from "./components/ProfilesPanel.vue";
@@ -96,7 +97,10 @@ onMounted(async () => {
       <h1>{{ TITLES[ui.page] }}</h1>
       <div class="page">
         <HomeView v-if="ui.page === 'home'" />
-        <ModelsPanel v-else-if="ui.page === 'models'" />
+        <template v-else-if="ui.page === 'models'">
+          <ModelsPanel />
+          <CatalogPanel />
+        </template>
         <KeysView v-else-if="ui.page === 'keys'" />
         <ProfilesPanel v-else-if="ui.page === 'profiles'" />
         <BenchPanel v-else-if="ui.page === 'bench'" />

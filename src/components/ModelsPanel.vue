@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { api, gbBytes, type DriveInfo, type ModelEntry } from "../lib/api";
 import { store } from "../lib/store";
@@ -27,6 +28,7 @@ async function scan() {
   try {
     models.value = await api.scanModels(dir.value);
     scanned.value = true;
+    store.modelsDir = dir.value;
     drive.value = driveOf(dir.value);
     if (store.selectedModel && !models.value.some((m) => m.path === store.selectedModel?.path)) {
       store.selectedModel = null;
@@ -77,15 +79,23 @@ function moeLabel(m: ModelEntry) {
 const ctxLabel = (n: number | null | undefined) =>
   !n ? "—" : n >= 1024 * 1024 ? `${Math.round(n / 1048576)}M` : `${Math.round(n / 1024)}k`;
 
-onMounted(async () => {
-  const [settings, d] = await Promise.all([api.getSettings(), api.listDrives()]);
-  drives.value = d;
+async function reload() {
+  const settings = await api.getSettings();
   if (settings.models_dir) {
     dir.value = settings.models_dir;
     await scan();
     store.selectedModel = models.value.find((m) => m.path === settings.model_path && m.complete) ?? null;
   }
+}
+
+let unlisten: UnlistenFn | undefined;
+onMounted(async () => {
+  drives.value = await api.listDrives();
+  await reload();
+  // A model downloaded from the catalogue is selected by the backend: show it.
+  unlisten = await listen("model-selected", reload);
 });
+onUnmounted(() => unlisten?.());
 </script>
 
 <template>

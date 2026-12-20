@@ -5,6 +5,7 @@ mod commands;
 mod desktop;
 mod engine;
 mod gateway;
+mod hub;
 mod hw;
 mod keys;
 mod models;
@@ -76,6 +77,7 @@ pub fn run() {
             app.manage(gateway);
 
             app.manage(crate::bench::BenchManager::new());
+            app.manage(crate::hub::download::Downloads::new());
             desktop::setup_tray(app.handle())?;
 
             // Started by Windows at login: stay in the tray.
@@ -140,6 +142,11 @@ pub fn run() {
             commands::bench::bench_progress,
             commands::bench::bench_results,
             commands::bench::bench_delete,
+            commands::hub::hub_search,
+            commands::hub::hub_repo,
+            commands::hub::hub_download,
+            commands::hub::hub_cancel,
+            commands::hub::hub_status,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
