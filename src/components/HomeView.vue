@@ -1,0 +1,181 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { api, gb, type EngineStatus, type Settings } from "../lib/api";
+import { fmtDuration, refreshGateway, server, serverLive, serverState, STATE_LABEL, tps } from "../lib/server";
+import { go, ui } from "../lib/ui";
+
+const settings = ref<Settings | null>(null);
+const engine = ref<EngineStatus | null>(null);
+const busy = ref(false);
+const error = ref("");
+const copied = ref("");
+
+const st = computed(() => server.status);
+const modelName = computed(() => {
+  const p = st.value?.model ?? settings.value?.model_path;
+  return p ? p.split(/[\\/]/).pop()!.replace(/(-\d{5}-of-\d{5})?\.gguf$/i, "") : null;
+});
+const ready = computed(() => !!settings.value?.model_path && !!engine.value?.current);
+const loadingFor = computed(() => {
+  void server.now;
+  return server.startingSince ? Math.max(0, Math.round((server.now - server.startingSince) / 1000)) : 0;
+});
+const uptime = computed(() => {
+  void server.now;
+  return st.value?.uptime_s != null ? fmtDuration(st.value.uptime_s) : null;
+});
+const apiUrl = computed(() => server.gateway?.urls[0] ?? null);
+const vram = computed(() => {
+  const s = server.stats;
+  if (!s) return "—";
+  return s.vram_process_mb != null ? gb(s.vram_process_mb) : s.vram_delta_mb != null ? "≈ " + gb(s.vram_delta_mb) : "—";
+});
+const curl = computed(
+  () => `curl ${apiUrl.value ?? "http://127.0.0.1:8080/v1"}/chat/completions \\
+  -H "Authorization: Bearer llx-VOTRE_CLE" -H "Content-Type: application/json" \\
+  -d '{"model":"local","messages":[{"role":"user","content":"Bonjour"}]}'`,
+);
+
+async function toggle() {
+  busy.value = true;
+  error.value = "";
+  try {
+    server.status = serverLive.value ? await api.serverStop() : await api.serverStart();
+  } catch (e) {
+    error.value = String(e);
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function copy(text: string, what: string) {
+  await navigator.clipboard.writeText(text);
+  copied.value = what;
+  setTimeout(() => (copied.value = ""), 1500);
+}
+
+onMounted(async () => {
+  [settings.value, engine.value] = await Promise.all([api.getSettings(), api.engineStatus()]);
+  await refreshGateway();
+});
+</script>
+
+<template>
+  <section class="hero card" :class="serverState">
+    <div class="hero-main">
+      <div class="state-line">
+        <span class="pill" :class="serverState">{{ STATE_LABEL[serverState] }}</span>
+        <span v-if="serverState === 'starting'" class="muted">chargement du modèle depuis {{ loadingFor }} s…</span>
+        <span v-else-if="serverState === 'running' && st?.load_s" class="muted">
+          prêt en {{ st.load_s.toFixed(1) }} s<template v-if="uptime"> · actif depuis {{ uptime }}</template>
+        </span>
+      </div>
+      <div class="model">{{ modelName ?? "Aucun modèle choisi" }}</div>
+      <div class="muted small">
+        <template v-if="ui.mode === 'normal'">Réglages automatiques, calibrés pour ce PC</template>
+        <template v-else>Profil : {{ st?.profile ?? settings?.active_profile ?? "—" }}</template>
+      </div>
+    </div>
+    <div class="hero-action">
+      <button
+        v-if="ready || serverLive"
+        class="big"
+        :class="serverLive ? 'stop' : 'start'"
+        :disabled="busy || serverState === 'stopping'"
+        @click="toggle"
+      >
+        {{ serverLive ? "Arrêter" : "Démarrer" }}
+      </button>
+      <template v-else>
+        <button v-if="!engine?.current" class="big start" @click="go('settings')">Installer le moteur</button>
+        <button v-else class="big start" @click="go('models')">Choisir un modèle</button>
+      </template>
+    </div>
+    <p v-if="error" class="error pre full">{{ error }}</p>
+    <p v-else-if="serverState === 'crashed' && st?.error" class="error full">{{ st.error }}</p>
+  </section>
+
+  <section class="card api">
+    <div class="api-head">
+      <h2>API compatible OpenAI</h2>
+      <span class="muted small">{{ server.gateway?.active_keys ?? 0 }} clé(s) active(s)</span>
+    </div>
+    <div v-if="apiUrl" class="url-row">
+      <code class="url">{{ apiUrl }}</code>
+      <button @click="copy(apiUrl, 'url')">{{ copied === "url" ? "Copié ✓" : "Copier" }}</button>
+      <button v-if="!server.gateway?.active_keys" class="primary" @click="go('keys')">Créer une clé</button>
+      <button v-else @click="go('keys')">Gérer les clés</button>
+    </div>
+    <p v-else class="error small">{{ server.gateway?.error ?? "Passerelle arrêtée." }}</p>
+    <details>
+      <summary>Exemple d'appel</summary>
+      <pre class="code">{{ curl }}</pre>
+      <button class="small-btn" @click="copy(curl, 'curl')">{{ copied === "curl" ? "Copié ✓" : "Copier" }}</button>
+    </details>
+  </section>
+
+  <section class="tiles">
+    <div class="tile">
+      <div class="v">{{ tps(st?.speed.gen_tps) }}</div>
+      <div class="k">tokens/s génération</div>
+    </div>
+    <div class="tile">
+      <div class="v">{{ tps(st?.speed.prompt_tps) }}</div>
+      <div class="k">tokens/s prompt</div>
+    </div>
+    <div class="tile">
+      <div class="v">{{ server.stats?.ram_mb != null ? gb(server.stats.ram_mb) : "—" }}</div>
+      <div class="k">RAM du modèle</div>
+    </div>
+    <div class="tile">
+      <div class="v">{{ vram }}</div>
+      <div class="k">VRAM du modèle</div>
+      <div v-if="server.stats?.vram_used_mb != null && server.stats.vram_total_mb" class="s">
+        GPU {{ gb(server.stats.vram_used_mb) }} / {{ gb(server.stats.vram_total_mb) }}
+      </div>
+    </div>
+  </section>
+  <p v-if="ui.mode === 'expert'" class="muted small links">
+    <button class="link" @click="go('server')">Logs et ligne de commande</button> ·
+    <button class="link" @click="go('bench')">Comparer les profils</button>
+  </p>
+</template>
+
+<style scoped>
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px 22px; }
+.hero { display: grid; grid-template-columns: 1fr auto; gap: 12px 24px; align-items: center; border-left: 4px solid var(--border); }
+.hero.running { border-left-color: var(--ok); }
+.hero.starting, .hero.stopping { border-left-color: var(--warn); }
+.hero.crashed { border-left-color: var(--danger); }
+.state-line { display: flex; align-items: center; gap: 10px; }
+.pill { font-size: 0.78rem; padding: 3px 10px; border-radius: 10px; background: var(--code); color: var(--muted); font-weight: 600; }
+.pill.running { background: var(--ok); color: #fff; }
+.pill.starting, .pill.stopping { background: var(--warn); color: #fff; }
+.pill.crashed { background: var(--danger); color: #fff; }
+.model { font-size: 1.35rem; font-weight: 600; margin: 8px 0 2px; word-break: break-all; }
+.big { font-size: 1.05rem; font-weight: 600; padding: 12px 30px; border-radius: 10px; min-width: 170px; }
+.big.start { background: var(--accent); border-color: var(--accent); color: #fff; }
+.big.stop { background: var(--panel); }
+.full { grid-column: 1 / -1; margin: 0; }
+.api-head { display: flex; justify-content: space-between; align-items: baseline; }
+h2 { margin: 0; font-size: 1.05rem; }
+.url-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+.url { font-size: 0.95rem; background: var(--code); padding: 6px 10px; border-radius: 6px; }
+details { margin-top: 12px; }
+summary { cursor: pointer; color: var(--muted); font-size: 0.88rem; }
+.code { background: var(--code); padding: 10px 12px; border-radius: 6px; font-size: 0.8rem; white-space: pre-wrap; word-break: break-all; }
+.small-btn { font-size: 0.82rem; padding: 3px 10px; }
+.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+.tile { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+.tile .v { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.tile .k { font-size: 0.8rem; color: var(--muted); }
+.tile .s { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.link { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; }
+.links { margin: 0; }
+.small { font-size: 0.85rem; }
+.muted { color: var(--muted); }
+.error { color: var(--danger); }
+.pre { white-space: pre-line; }
+@media (max-width: 900px) { .tiles { grid-template-columns: repeat(2, 1fr); } }
+</style>

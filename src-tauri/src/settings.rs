@@ -33,11 +33,23 @@ pub struct AppPrefs {
     pub close_to_tray: bool,
     /// Start llama-server with the active profile when LLMix starts.
     pub autostart_model: bool,
+    /// Interface mode: "normal" (automatic settings) or "expert" (every parameter).
+    pub ui_mode: UiMode,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UiMode {
+    /// Everything is calibrated automatically for the machine and the model.
+    #[default]
+    Normal,
+    /// Profiles, benchmark, logs and every llama-server parameter are exposed.
+    Expert,
 }
 
 impl Default for AppPrefs {
     fn default() -> Self {
-        Self { close_to_tray: true, autostart_model: false }
+        Self { close_to_tray: true, autostart_model: false, ui_mode: UiMode::Normal }
     }
 }
 

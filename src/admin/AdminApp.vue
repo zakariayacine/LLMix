@@ -140,6 +140,7 @@ onMounted(refresh);
 </template>
 
 <style scoped>
+main { max-width: 960px; margin: 0 auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; }
 .top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
 .top h1 { margin: 0; }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }

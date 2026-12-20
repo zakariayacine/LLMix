@@ -237,9 +237,12 @@ export interface GatewayStatus {
   active_keys: number;
 }
 
+export type UiMode = "normal" | "expert";
+
 export interface Prefs {
   close_to_tray: boolean;
   autostart_model: boolean;
+  ui_mode: UiMode;
   launch_at_login: boolean;
 }
 
