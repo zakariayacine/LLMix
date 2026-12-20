@@ -5,7 +5,9 @@ use std::sync::Arc;
 use tauri::State;
 
 use super::{blocking, Engine, SettingsState};
+use crate::engine::EngineManager;
 use crate::hw;
+use crate::settings::SettingsStore;
 use crate::process::logs::LogLine;
 use crate::process::{Launch, ServerManager, ServerStats, ServerStatus};
 
@@ -13,7 +15,7 @@ pub type Server<'a> = State<'a, Arc<ServerManager>>;
 
 /// Resolve exe + arguments from the active profile and selected model, and refuse
 /// to launch when the profile has errors or flags unknown to the installed engine.
-async fn resolve(settings: &SettingsState<'_>, engine: &Engine<'_>) -> Result<Launch, String> {
+pub async fn resolve(settings: &SettingsStore, engine: &EngineManager) -> Result<Launch, String> {
     let s = settings.get();
     let model = s.model_path.clone().ok_or("Choisissez d'abord un modèle.")?;
     if !std::path::Path::new(&model).is_file() {
@@ -47,7 +49,7 @@ pub async fn server_start(
     engine: Engine<'_>,
     server: Server<'_>,
 ) -> Result<ServerStatus, String> {
-    let launch = resolve(&settings, &engine).await?;
+    let launch = resolve(settings.inner(), engine.inner()).await?;
     server.start(launch)
 }
 
@@ -64,7 +66,7 @@ pub async fn server_restart(
     engine: Engine<'_>,
     server: Server<'_>,
 ) -> Result<ServerStatus, String> {
-    let launch = resolve(&settings, &engine).await?;
+    let launch = resolve(settings.inner(), engine.inner()).await?;
     server.stop_async().await;
     server.start(launch)
 }

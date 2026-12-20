@@ -22,6 +22,23 @@ pub struct Settings {
     pub active_profile: Option<String>,
     /// API gateway (port, local network).
     pub gateway: GatewayConfig,
+    /// Window, tray and startup behaviour.
+    pub app: AppPrefs,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AppPrefs {
+    /// Closing the window keeps LLMix running in the notification area.
+    pub close_to_tray: bool,
+    /// Start llama-server with the active profile when LLMix starts.
+    pub autostart_model: bool,
+}
+
+impl Default for AppPrefs {
+    fn default() -> Self {
+        Self { close_to_tray: true, autostart_model: false }
+    }
 }
 
 pub struct SettingsStore {

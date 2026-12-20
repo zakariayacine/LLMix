@@ -1,5 +1,6 @@
 mod admin;
 mod commands;
+mod desktop;
 mod engine;
 mod gateway;
 mod hw;
@@ -22,6 +23,12 @@ use tauri::{Emitter, Manager, RunEvent};
 pub fn run() {
     use commands::*;
     let app = tauri::Builder::default()
+        // Must be first: a second launch only brings the running LLMix forward.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| desktop::show_main(app)))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![desktop::MINIMIZED_FLAG]),
+        ))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -29,11 +36,15 @@ pub fn run() {
             app.manage(Arc::new(EngineManager::new(root)));
             let cfg = app.path().app_config_dir()?.join("settings.json");
             app.manage(Arc::new(SettingsStore::load(cfg)));
+            let prefs = app.state::<Arc<SettingsStore>>().get().app;
 
             let handle = app.handle().clone();
             let server = ServerManager::new(move |e| {
                 let _ = match e {
-                    Event::Status(s) => handle.emit("server-status", s),
+                    Event::Status(s) => {
+                        desktop::update_tray(&handle, &s);
+                        handle.emit("server-status", s)
+                    }
                     Event::Log(l) => handle.emit("server-log", l),
                 };
             });
@@ -50,6 +61,21 @@ pub fn run() {
             let g = Arc::clone(&gateway);
             tauri::async_runtime::spawn(async move { g.apply(cfg).await });
             app.manage(gateway);
+
+            desktop::setup_tray(app.handle())?;
+
+            // Started by Windows at login: stay in the tray.
+            if !std::env::args().any(|a| a == desktop::MINIMIZED_FLAG) {
+                desktop::show_main(app.handle());
+            }
+            if prefs.autostart_model {
+                let h = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = desktop::start_model(&h).await {
+                        eprintln!("LLMix: automatic model start failed: {e}");
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -87,12 +113,20 @@ pub fn run() {
             commands::keys::key_revoke,
             commands::keys::key_delete,
             commands::keys::usage_list,
+            desktop::prefs_get,
+            desktop::prefs_set,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|handle, event| match event {
+        // Last window closed (not "Quit"): keep serving the API from the tray.
+        RunEvent::ExitRequested { code: None, api, .. } => {
+            if handle.state::<Arc<SettingsStore>>().get().app.close_to_tray {
+                api.prevent_exit();
+            }
+        }
+        RunEvent::Exit => {
             // Stop llama-server cleanly; the job object also kills it if we crash.
             let server = handle.state::<Arc<ServerManager>>().inner().clone();
             let gateway = handle.state::<Arc<Gateway>>().inner().clone();
@@ -101,5 +135,6 @@ pub fn run() {
                 server.stop_async().await;
             });
         }
+        _ => {}
     });
 }

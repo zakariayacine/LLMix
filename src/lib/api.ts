@@ -237,7 +237,15 @@ export interface GatewayStatus {
   active_keys: number;
 }
 
+export interface Prefs {
+  close_to_tray: boolean;
+  autostart_model: boolean;
+  launch_at_login: boolean;
+}
+
 export const api = {
+  prefsGet: () => invoke<Prefs>("prefs_get"),
+  prefsSet: (prefs: Prefs) => invoke<Prefs>("prefs_set", { prefs }),
   adminInfo: () => invoke<{ configured: boolean; min_length: number }>("admin_info"),
   adminSetPassword: (password: string) =>
     invoke<{ configured: boolean; min_length: number }>("admin_set_password", { password }),
