@@ -5,10 +5,14 @@ build CUDA) et l'expose en **API compatible OpenAI**, protégée par des clés �
 
 - **Moteur** : `llama-server.exe` téléchargé et mis à jour depuis les Releases officielles de llama.cpp
   (variante CUDA adaptée au pilote, empreinte SHA-256 vérifiée, retour à la version précédente).
+- **Catalogue Hugging Face** : recherche des dépôts GGUF publics, analyse du modèle à distance, note de
+  chaque quantification pour *ce* PC et recommandation ; téléchargement reprenable, vérifié (SHA-256).
 - **Modèles** : choix du lecteur et du dossier, détection des GGUF en plusieurs parties, lecture des
-  métadonnées (architecture, couches, MoE, quantification).
-- **Profils** de réglages (8 Go, 4 Go, perso) entièrement modifiables, avec suggestions `-t` / `-ngl` / `-c`
-  calculées d'après le matériel détecté (GPU, VRAM libre, RAM, cœurs performance).
+  métadonnées (architecture, couches, MoE, couches MTP, quantification).
+- **Mode normal** : tous les réglages de `llama-server` calculés automatiquement d'après le matériel et le
+  modèle. **Mode expert** : profils (8 Go, 4 Go, perso) dont chaque paramètre est modifiable, benchmark, logs.
+- **Démarrage rapide** : *toujours prêt*, *à la demande* (la première requête démarre le modèle) ou manuel ;
+  préchargement du modèle dans le cache mémoire de Windows.
 - **Serveur** : démarrer / arrêter / redémarrer, logs en direct, tokens/s, RAM et VRAM utilisées.
 - **Passerelle** : `/v1/chat/completions`, `/v1/completions`, `/v1/models`, streaming SSE ; une requête modèle
   à la fois, file d'attente bornée ; `llama-server` n'écoute que sur `127.0.0.1`.
@@ -37,17 +41,50 @@ Données de l'application :
 
 ## Premier lancement
 
-1. **Administration web** (cadre en haut de la fenêtre) : choisir le mot de passe de l'admin web
-   (10 caractères minimum). Il ne peut être défini que depuis la fenêtre de l'application.
-2. **Moteur llama.cpp** : cliquer sur *Vérifier* puis *Installer* (≈ 650 Mo : serveur + runtime CUDA).
-3. **Modèles** : choisir le lecteur puis le dossier contenant les `.gguf`, et sélectionner le modèle.
-   Pour un modèle en plusieurs parties, LLMix affiche un seul modèle et passe la première partie au moteur.
-4. **Profils** : garder *8 Go VRAM* (commande de référence ci-dessous) ou l'ajuster ;
-   *Appliquer la suggestion matérielle* remplit `-t`, `-ngl` et `-c` d'après la machine.
-5. **Serveur** : *Démarrer*. Le modèle est prêt quand l'état passe à *Prêt*.
-6. **Clés API** : *Nouvelle clé*, la copier — elle n'est plus affichée ensuite.
+L'*Accueil* affiche un guide **Premiers pas** qui coche chaque étape au fur et à mesure :
 
-Profil *8 Go VRAM* (RTX 3070 Ti 8 Go, Qwen4-35B-A3B UD-Q4_K_M) :
+1. **Installer le moteur llama.cpp** : un clic (≈ 650 Mo : serveur + runtime CUDA adapté au pilote).
+2. **Choisir le dossier des modèles** (page *Modèles*) : de préférence sur un SSD, avec 30 à 40 Go libres
+   par gros modèle.
+3. **Télécharger un modèle** : dans *Télécharger depuis Hugging Face*, rechercher (ex. `Qwen4`) et ouvrir un
+   dépôt. LLMix lit l'en-tête du modèle à distance, note chaque version (*Très rapide* : tout en VRAM,
+   *Rapide* : MoE avec experts en RAM, *Lent*, *Trop gros*) et en recommande une. Le téléchargement
+   reprend où il s'était arrêté s'il est interrompu ; le modèle est sélectionné à la fin.
+   Un modèle déjà présent sur le disque se choisit dans la liste au-dessus.
+4. **Créer une clé API** (page *Clés API*) : la copier, elle n'est plus affichée ensuite.
+5. *Facultatif* : **mot de passe de l'administration web** (page *Paramètres*, 10 caractères minimum). Il
+   ne peut être défini que depuis la fenêtre de l'application.
+6. **Démarrer**. Le modèle est prêt quand l'état passe à *Prêt*.
+
+### Mode normal et mode expert
+
+Le sélecteur en bas à gauche choisit le mode :
+
+- **Normal** (par défaut) : LLMix calcule tous les réglages d'après le matériel et le modèle — threads sur
+  les cœurs performance, contexte selon la VRAM libre, `--cpu-moe` et cache GPU des experts dimensionné sur
+  la VRAM restante pour un MoE, cache KV `q8_0`, chargement `mmap` si le modèle tient en RAM,
+  `--spec-type draft-mtp` si le modèle a des couches MTP. Les options inconnues du moteur installé sont
+  retirées ; si le modèle ne se charge pas, des variantes plus prudentes sont essayées automatiquement.
+  *Accueil → Réglages calculés pour ce PC* montre la commande et la raison de chaque choix.
+- **Expert** : le profil actif est utilisé tel quel. Pages supplémentaires *Profils* (chaque paramètre),
+  *Benchmark* et *Serveur & logs*.
+
+### Démarrage rapide
+
+*Paramètres → Démarrage du modèle* :
+
+| Mode | Comportement |
+|---|---|
+| **Toujours prêt** | le modèle se charge au lancement de LLMix (avec *Lancer LLMix avec Windows* : prêt dès l'ouverture de session) |
+| **À la demande** | la première requête API démarre le modèle et attend qu'il soit prêt ; déchargé après N minutes sans requête |
+| **Manuel** | bouton *Démarrer* uniquement |
+
+**Préchargement** (activé par défaut) : quand le modèle est arrêté et tient en RAM, LLMix lit ses fichiers
+une fois en arrière-plan, en priorité basse, pour que Windows les garde en cache. Avec le chargement `mmap`,
+le démarrage suivant ne relit pas le disque. Une requête envoyée pendant un chargement attend (jusqu'à
+10 minutes) au lieu d'échouer.
+
+Commande de référence (profil expert *8 Go VRAM*, RTX 3070 Ti 8 Go, Qwen4-35B-A3B UD-Q4_K_M) :
 
 ```
 llama-server.exe -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --cpu-moe --moe-cache-mib 1000
@@ -134,7 +171,7 @@ for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta?.
 |---|---|
 | `401` | clé absente, invalide, révoquée ou expirée |
 | `429` | file d'attente pleine, limite de requêtes par minute ou quota de tokens de la clé atteint (en-tête `Retry-After`) |
-| `503` | aucun modèle chargé, ou modèle en cours de chargement |
+| `503` | aucun modèle démarré (hors mode *à la demande*), ou chargement plus long que 10 minutes |
 
 Une seule génération tourne à la fois ; les autres requêtes attendent leur tour (8 en attente par défaut).
 
@@ -153,7 +190,7 @@ après 5 mots de passe erronés.
 
 ## Benchmark
 
-Panneau *Benchmark* : cocher les profils à comparer et lancer. Pour chaque profil, LLMix recharge le
+Page *Benchmark* (mode expert) : cocher les profils à comparer et lancer. Pour chaque profil, LLMix recharge le
 modèle puis mesure le temps de chargement, la vitesse du prompt, le temps avant le premier token, la
 vitesse de génération (médiane, min, max sur N passes) et les pics de RAM / VRAM. L'API ne répond pas
 pendant les chargements ; le modèle actif est relancé à la fin.
