@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, gb, type AutoView, type EngineStatus, type PreloadStatus, type Settings } from "../lib/api";
 import { fmtDuration, refreshGateway, server, serverLive, serverState, STATE_LABEL, tps } from "../lib/server";
 import { go, ui } from "../lib/ui";
+import SetupChecklist from "./SetupChecklist.vue";
 
 const settings = ref<Settings | null>(null);
 const engine = ref<EngineStatus | null>(null);
@@ -78,8 +79,12 @@ async function copy(text: string, what: string) {
   setTimeout(() => (copied.value = ""), 1500);
 }
 
-onMounted(async () => {
+async function reloadBasics() {
   [settings.value, engine.value] = await Promise.all([api.getSettings(), api.engineStatus()]);
+}
+
+onMounted(async () => {
+  await reloadBasics();
   await refreshGateway();
   loadAuto();
   pollPreload();
@@ -89,6 +94,7 @@ watch(() => ui.mode, loadAuto);
 </script>
 
 <template>
+  <SetupChecklist @changed="reloadBasics" />
   <section class="hero card" :class="serverState">
     <div class="hero-main">
       <div class="state-line">
