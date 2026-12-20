@@ -7,6 +7,7 @@ import ProfilesPanel from "./components/ProfilesPanel.vue";
 import ServerPanel from "./components/ServerPanel.vue";
 import { ref } from "vue";
 import AdminPanel from "./components/AdminPanel.vue";
+import BenchPanel from "./components/BenchPanel.vue";
 import GatewayPanel from "./components/GatewayPanel.vue";
 import KeysPanel from "./components/KeysPanel.vue";
 import UsagePanel from "./components/UsagePanel.vue";
@@ -27,6 +28,7 @@ const keys = ref<InstanceType<typeof KeysPanel> | null>(null);
     <HardwarePanel />
     <ModelsPanel />
     <ProfilesPanel />
+    <BenchPanel />
     <EnginePanel />
     <PrefsPanel />
   </main>

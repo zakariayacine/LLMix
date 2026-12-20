@@ -243,7 +243,51 @@ export interface Prefs {
   launch_at_login: boolean;
 }
 
+export interface BenchRequest {
+  profiles: string[];
+  runs: number;
+  prompt_tokens: number;
+  gen_tokens: number;
+}
+
+export interface BenchResult {
+  id: number;
+  ts: number;
+  profile_id: string;
+  profile_name: string;
+  model: string;
+  args: string;
+  runs: number;
+  prompt_tokens: number | null;
+  gen_tokens: number | null;
+  load_s: number | null;
+  prompt_tps: number | null;
+  gen_tps: number | null;
+  gen_tps_min: number | null;
+  gen_tps_max: number | null;
+  ttft_ms: number | null;
+  ram_peak_mb: number | null;
+  vram_peak_mb: number | null;
+  error: string | null;
+}
+
+export interface BenchProgress {
+  running: boolean;
+  profile_index: number;
+  profile_count: number;
+  profile_name: string | null;
+  phase: "loading" | "warmup" | "run" | "restoring" | "done" | "cancelled" | "error";
+  run: number;
+  runs: number;
+  message: string | null;
+}
+
 export const api = {
+  benchStart: (req: BenchRequest) => invoke<void>("bench_start", { req }),
+  benchCancel: () => invoke<void>("bench_cancel"),
+  benchProgress: () => invoke<BenchProgress>("bench_progress"),
+  benchResults: () => invoke<BenchResult[]>("bench_results"),
+  benchDelete: (id: number | null) => invoke<void>("bench_delete", { id }),
   prefsGet: () => invoke<Prefs>("prefs_get"),
   prefsSet: (prefs: Prefs) => invoke<Prefs>("prefs_set", { prefs }),
   adminInfo: () => invoke<{ configured: boolean; min_length: number }>("admin_info"),

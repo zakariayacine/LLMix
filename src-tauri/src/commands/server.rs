@@ -16,19 +16,31 @@ pub type Server<'a> = State<'a, Arc<ServerManager>>;
 /// Resolve exe + arguments from the active profile and selected model, and refuse
 /// to launch when the profile has errors or flags unknown to the installed engine.
 pub async fn resolve(settings: &SettingsStore, engine: &EngineManager) -> Result<Launch, String> {
+    resolve_profile(settings, engine, None).await
+}
+
+/// Same as [resolve], with an explicit profile id (benchmark) instead of the active one.
+pub async fn resolve_profile(
+    settings: &SettingsStore,
+    engine: &EngineManager,
+    profile_id: Option<&str>,
+) -> Result<Launch, String> {
     let s = settings.get();
     let model = s.model_path.clone().ok_or("Choisissez d'abord un modèle.")?;
     if !std::path::Path::new(&model).is_file() {
         return Err(format!("Modèle introuvable : {model}"));
     }
-    let active = s.active_profile.clone().unwrap_or_else(|| "8gb".into());
+    let active = match profile_id {
+        Some(id) => id.to_string(),
+        None => s.active_profile.clone().unwrap_or_else(|| "8gb".into()),
+    };
     let profile = s
         .profiles
         .iter()
         .find(|p| p.id == active)
         .cloned()
         .or_else(|| crate::profiles::builtin(&active))
-        .ok_or("Profil actif introuvable.")?;
+        .ok_or_else(|| format!("Profil introuvable : {active}"))?;
     let (errors, _) = profile.params.check();
     if !errors.is_empty() {
         return Err(format!("Profil « {} » invalide :\n{}", profile.name, errors.join("\n")));

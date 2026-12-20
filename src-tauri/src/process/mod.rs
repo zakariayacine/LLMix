@@ -124,6 +124,30 @@ pub fn model_alias(path: &str) -> String {
     if is_split { stem[..stem.len() - 15].to_string() } else { stem.to_string() }
 }
 
+/// The root cause of a failed run: llama.cpp prints a short burst of error lines
+/// ("failed to ...") ending with a generic one, so take the first line of the last
+/// burst, without its timestamp/level prefix.
+fn last_error_line(lines: &[LogLine]) -> Option<String> {
+    let is_err = |t: &str| {
+        let l = t.to_ascii_lowercase();
+        !t.starts_with("[LLMix]") && (l.contains("error") || l.contains("failed"))
+    };
+    let recent: Vec<&str> = lines.iter().rev().take(60).map(|l| l.text.as_str()).collect();
+    let last = recent.iter().position(|t| is_err(t))?;
+    let mut first = last;
+    // walk back (older lines) while the burst continues, tolerating one unrelated line
+    let mut i = last + 1;
+    while i < recent.len() && i <= first + 2 {
+        if is_err(recent[i]) {
+            first = i;
+        }
+        i += 1;
+    }
+    let t = recent[first];
+    // "0.00.258.182 W llama_init_from_model: failed ..." -> "llama_init_from_model: failed ..."
+    let msg = [" E ", " W ", " I "].iter().find_map(|m| t.split_once(m).map(|(_, r)| r)).unwrap_or(t).trim();
+    Some(msg.chars().take(300).collect())
+}
 fn main_gpu_used() -> Option<u64> {
     crate::hw::gpu_usage().iter().max_by_key(|g| g.vram_total_mb).map(|g| g.vram_used_mb)
 }
@@ -314,7 +338,9 @@ impl ServerManager {
             };
             let requested = me.inner.lock().unwrap().state == State::Stopping;
             let code = exit.as_ref().ok().and_then(|s| s.code());
-            me.log(format!("[LLMix] llama-server arrêté (code {code:?})"));
+            let code_text = code.map_or_else(|| "inconnu".to_string(), |c| c.to_string());
+            me.log(format!("[LLMix] llama-server arrêté (code {code_text})"));
+            let cause = if requested { None } else { last_error_line(&me.logs()) };
             me.set_state(generation, |i| {
                 i.pid = None;
                 i.port = None;
@@ -324,8 +350,9 @@ impl ServerManager {
                     i.state = State::Stopped;
                 } else {
                     i.state = State::Crashed;
-                    i.error.get_or_insert_with(|| {
-                        format!("llama-server s'est arrêté de façon inattendue (code {code:?}). Voir les logs.")
+                    i.error.get_or_insert_with(|| match cause {
+                        Some(cause) => format!("llama-server s'est arrêté (code {code_text}) : {cause}"),
+                        None => format!("llama-server s'est arrêté de façon inattendue (code {code_text}). Voir les logs."),
                     });
                 }
             });
@@ -391,6 +418,19 @@ impl ServerManager {
         }
     }
 
+    /// Forget a crash (state back to Stopped), e.g. after a benchmark that failed on purpose-built profiles.
+    pub fn clear_crash(&self) {
+        {
+            let mut i = self.inner.lock().unwrap();
+            if i.state != State::Crashed {
+                return;
+            }
+            i.state = State::Stopped;
+            i.error = None;
+        }
+        self.emit_status();
+    }
+
     /// Memory usage of the running server.
     pub fn stats(&self) -> ServerStats {
         let (pid, baseline) = {
@@ -412,6 +452,23 @@ impl ServerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_cause_is_the_first_line_of_the_last_error_burst() {
+        let l = |t: &str| LogLine { ts: 0, text: t.into() };
+        let lines = vec![
+            l("0.00.100.000 I srv  load_model: loading model"),
+            l("0.00.258.182 W llama_init_from_model: failed to initialize the context: MoE cache requires a MoE model"),
+            l("0.00.258.185 E cmn  common_init_: failed to create context with model 'x.gguf'"),
+            l("0.00.258.190 E srv  load_model: failed to load model, 'x.gguf'"),
+            l("[LLMix] llama-server arrêté (code 1)"),
+        ];
+        assert_eq!(
+            last_error_line(&lines).as_deref(),
+            Some("llama_init_from_model: failed to initialize the context: MoE cache requires a MoE model")
+        );
+        assert_eq!(last_error_line(&lines[..1]), None);
+    }
 
     #[test]
     fn model_alias_strips_extension_and_split_suffix() {

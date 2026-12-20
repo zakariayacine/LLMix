@@ -1,5 +1,6 @@
 //! Tauri commands called by the Vue UI, grouped by feature.
 
+pub mod bench;
 pub mod gateway;
 pub mod keys;
 pub mod profiles;

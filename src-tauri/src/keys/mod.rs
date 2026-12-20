@@ -167,6 +167,27 @@ CREATE INDEX usage_ts ON usage(ts);
 CREATE INDEX usage_key_ts ON usage(key_id, ts);
 "#, r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"#, r#"
+CREATE TABLE bench (
+    id INTEGER PRIMARY KEY,
+    ts INTEGER NOT NULL,
+    profile_id TEXT NOT NULL,
+    profile_name TEXT NOT NULL,
+    model TEXT NOT NULL,
+    args TEXT NOT NULL,
+    runs INTEGER NOT NULL,
+    prompt_tokens INTEGER,
+    gen_tokens INTEGER,
+    load_s REAL,
+    prompt_tps REAL,
+    gen_tps REAL,
+    gen_tps_min REAL,
+    gen_tps_max REAL,
+    ttft_ms REAL,
+    ram_peak_mb INTEGER,
+    vram_peak_mb INTEGER,
+    error TEXT
+);
 "#];
 
 impl KeyStore {
@@ -411,6 +432,11 @@ impl KeyStore {
             q.push_back(now);
         }
         Ok(())
+    }
+
+    /// The shared SQLite connection (benchmark results live in the same file).
+    pub fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.db.lock().unwrap()
     }
 
     /// Small key/value settings stored next to the keys (e.g. admin password hash).

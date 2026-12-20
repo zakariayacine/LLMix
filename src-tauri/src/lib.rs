@@ -1,4 +1,5 @@
 mod admin;
+mod bench;
 mod commands;
 mod desktop;
 mod engine;
@@ -62,6 +63,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { g.apply(cfg).await });
             app.manage(gateway);
 
+            app.manage(crate::bench::BenchManager::new());
             desktop::setup_tray(app.handle())?;
 
             // Started by Windows at login: stay in the tray.
@@ -115,6 +117,11 @@ pub fn run() {
             commands::keys::usage_list,
             desktop::prefs_get,
             desktop::prefs_set,
+            commands::bench::bench_start,
+            commands::bench::bench_cancel,
+            commands::bench::bench_progress,
+            commands::bench::bench_results,
+            commands::bench::bench_delete,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
