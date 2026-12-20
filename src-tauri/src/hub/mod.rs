@@ -409,6 +409,23 @@ mod tests {
     }
 
     #[test]
+    fn mtp_side_models_at_the_root_are_ignored() {
+        let tree = vec![
+            entry("Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", 33_500_000_000),
+            entry("Qwen4-35B-A3B-Uncensored-Q8_0.gguf", 55_300_000_000),
+            entry("mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf", 800_000_000),
+            entry("mtp-Qwen4-35B-A3B-Uncensored-BF16.gguf", 3_500_000_000),
+            entry("mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", 1_200_000_000),
+            entry("mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf", 1_900_000_000),
+        ];
+        let q = group_quants(tree);
+        let sizes: Vec<(&str, u64)> = q.iter().map(|q| (q.name.as_str(), q.size_bytes)).collect();
+        assert_eq!(sizes, [("Q4_K_M", 33_500_000_000), ("Q8_0", 55_300_000_000)]);
+        let (_, rec) = rate(q, Some(&moe_info()), "OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF", &machine());
+        assert_eq!(rec.as_deref(), Some("Q4_K_M"));
+    }
+
+    #[test]
     fn small_dense_model_goes_fully_on_gpu() {
         let tree = vec![
             entry("m-Q4_K_M.gguf", 4_000_000_000),
