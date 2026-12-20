@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
 pub use proxy::UpstreamSource;
+use crate::admin::{AdminAuth, AdminState};
 use crate::keys::KeyStore;
 use proxy::AppState;
 use queue::ModelQueue;
@@ -26,11 +27,13 @@ pub struct GatewayConfig {
     pub max_queue: usize,
     /// Accept requests coming from this machine without an API key.
     pub local_no_auth: bool,
+    /// Web admin (/admin) reachable from other machines too.
+    pub admin_remote: bool,
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { port: 8080, lan: false, max_queue: 8, local_no_auth: false }
+        Self { port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false }
     }
 }
 
@@ -76,6 +79,7 @@ struct Running {
 pub struct Gateway {
     upstream: Arc<dyn UpstreamSource>,
     keys: Arc<KeyStore>,
+    auth: Arc<AdminAuth>,
     http: reqwest::Client,
     state: Mutex<Inner>,
 }
@@ -89,7 +93,7 @@ fn lan_ip() -> Option<IpAddr> {
 }
 
 impl Gateway {
-    pub fn new(upstream: Arc<dyn UpstreamSource>, keys: Arc<KeyStore>) -> Arc<Self> {
+    pub fn new(upstream: Arc<dyn UpstreamSource>, keys: Arc<KeyStore>, auth: Arc<AdminAuth>) -> Arc<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .pool_idle_timeout(Duration::from_secs(30))
@@ -97,7 +101,7 @@ impl Gateway {
             .expect("http client");
         let cfg = GatewayConfig::default();
         let queue = ModelQueue::new(cfg.max_queue);
-        Arc::new(Self { upstream, keys, http, state: Mutex::new(Inner { cfg, running: None, error: None, queue }) })
+        Arc::new(Self { upstream, keys, auth, http, state: Mutex::new(Inner { cfg, running: None, error: None, queue }) })
     }
 
     pub fn status(&self) -> GatewayStatus {
@@ -140,7 +144,13 @@ impl Gateway {
                     http: self.http.clone(),
                     keys: Arc::clone(&self.keys),
                     local_no_auth: cfg.local_no_auth,
-                }));
+                }))
+                .merge(crate::admin::router(Arc::new(AdminState {
+                    auth: Arc::clone(&self.auth),
+                    keys: Arc::clone(&self.keys),
+                    upstream: Arc::clone(&self.upstream),
+                    remote: cfg.admin_remote,
+                })));
                 let (tx, rx) = oneshot::channel::<()>();
                 let task = tokio::spawn(async move {
                     let _ = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
@@ -204,7 +214,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_restart_and_port_conflict() {
-        let g = Gateway::new(Arc::new(Down), Arc::new(KeyStore::in_memory()));
+        let g = { let k = Arc::new(KeyStore::in_memory()); Gateway::new(Arc::new(Down), Arc::clone(&k), Arc::new(AdminAuth::new(k))) };
         let port = free_port();
         let st = g.apply(GatewayConfig { port, ..Default::default() }).await;
         assert!(st.running, "{:?}", st.error);
@@ -214,7 +224,7 @@ mod tests {
         assert_eq!(h["model"], "stopped");
 
         // a second gateway on the same port fails with a clear message
-        let g2 = Gateway::new(Arc::new(Down), Arc::new(KeyStore::in_memory()));
+        let g2 = { let k = Arc::new(KeyStore::in_memory()); Gateway::new(Arc::new(Down), Arc::clone(&k), Arc::new(AdminAuth::new(k))) };
         let st2 = g2.apply(GatewayConfig { port, ..Default::default() }).await;
         assert!(!st2.running);
         assert!(st2.error.unwrap().contains("déjà utilisé"));
@@ -231,7 +241,7 @@ mod tests {
     #[test]
     fn config_defaults_and_checks() {
         let c: GatewayConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(c, GatewayConfig { port: 8080, lan: false, max_queue: 8, local_no_auth: false });
+        assert_eq!(c, GatewayConfig { port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false });
         assert!(GatewayConfig { port: 0, ..c.clone() }.check().is_err());
         assert!(c.check().is_ok());
     }

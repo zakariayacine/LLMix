@@ -165,6 +165,8 @@ CREATE TABLE usage (
 );
 CREATE INDEX usage_ts ON usage(ts);
 CREATE INDEX usage_key_ts ON usage(key_id, ts);
+"#, r#"
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 "#];
 
 impl KeyStore {
@@ -409,6 +411,29 @@ impl KeyStore {
             q.push_back(now);
         }
         Ok(())
+    }
+
+    /// Small key/value settings stored next to the keys (e.g. admin password hash).
+    pub fn meta_get(&self, key: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<(), String> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [key, value],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     pub fn log(&self, r: &UsageRecord) {

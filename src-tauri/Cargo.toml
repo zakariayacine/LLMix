@@ -35,6 +35,8 @@ tauri-plugin-dialog = "2.9.0"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 getrandom = "0.4.4"
+argon2 = "0.6.0"
+rust-embed = { version = "8.14.0", features = ["include-exclude"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

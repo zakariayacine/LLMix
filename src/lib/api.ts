@@ -222,6 +222,7 @@ export interface GatewayConfig {
   lan: boolean;
   max_queue: number;
   local_no_auth: boolean;
+  admin_remote: boolean;
 }
 
 export interface GatewayStatus {
@@ -237,6 +238,9 @@ export interface GatewayStatus {
 }
 
 export const api = {
+  adminInfo: () => invoke<{ configured: boolean; min_length: number }>("admin_info"),
+  adminSetPassword: (password: string) =>
+    invoke<{ configured: boolean; min_length: number }>("admin_set_password", { password }),
   gatewayStatus: () => invoke<GatewayStatus>("gateway_status"),
   gatewayApply: (config: GatewayConfig) => invoke<GatewayStatus>("gateway_apply", { config }),
 

@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, type GatewayConfig, type GatewayStatus } from "../lib/api";
 
 const status = ref<GatewayStatus | null>(null);
-const form = ref<GatewayConfig>({ port: 8080, lan: false, max_queue: 8, local_no_auth: false });
+const form = ref<GatewayConfig>({ port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false });
 const busy = ref(false);
 const error = ref("");
 const copied = ref("");
@@ -97,6 +97,10 @@ onUnmounted(() => clearInterval(timer));
       <label class="field check" title="Pratique pour tester ; les autres machines doivent toujours fournir une clé.">
         <input v-model="form.local_no_auth" type="checkbox" />
         <span>Sans clé depuis cette machine</span>
+      </label>
+      <label v-if="form.lan" class="field check" title="Par défaut, /admin n'est ouvert qu'à cette machine.">
+        <input v-model="form.admin_remote" type="checkbox" />
+        <span>Administration web depuis le réseau</span>
       </label>
       <button class="primary" :disabled="busy || !dirty" @click="apply">Appliquer</button>
     </div>

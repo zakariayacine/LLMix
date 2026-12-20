@@ -1,3 +1,4 @@
+mod admin;
 mod commands;
 mod engine;
 mod gateway;
@@ -42,7 +43,9 @@ pub fn run() {
             let db = app.path().app_local_data_dir()?.join("llmix.db");
             let keys = Arc::new(KeyStore::open(&db).map_err(|e| format!("base {}: {e}", db.display()))?);
             app.manage(Arc::clone(&keys));
-            let gateway = Gateway::new(server, keys);
+            let auth = Arc::new(admin::AdminAuth::new(Arc::clone(&keys)));
+            app.manage(Arc::clone(&auth));
+            let gateway = Gateway::new(server, keys, auth);
             let cfg = app.state::<Arc<SettingsStore>>().get().gateway;
             let g = Arc::clone(&gateway);
             tauri::async_runtime::spawn(async move { g.apply(cfg).await });
@@ -76,6 +79,8 @@ pub fn run() {
             server::server_stats,
             commands::gateway::gateway_status,
             commands::gateway::gateway_apply,
+            commands::gateway::admin_info,
+            commands::gateway::admin_set_password,
             commands::keys::keys_list,
             commands::keys::key_create,
             commands::keys::key_update,

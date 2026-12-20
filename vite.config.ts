@@ -8,6 +8,14 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [vue()],
 
+  // Relative URLs: the same build is loaded by Tauri (/) and by the web admin (/admin/).
+  base: "./",
+  build: {
+    rollupOptions: {
+      input: { main: "index.html", admin: "admin.html" },
+    },
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors
