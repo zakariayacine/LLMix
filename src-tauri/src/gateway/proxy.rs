@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
@@ -17,6 +17,8 @@ use super::queue::ModelQueue;
 use crate::keys::{now_ms, AuthError, AuthKey, KeyStore, LimitError, UsageRecord};
 use crate::process::Upstream;
 
+/// Longest wait for a loading model before answering 503 (large models from disk).
+const LOAD_WAIT: Duration = Duration::from_secs(600);
 /// Request bodies above this size are refused (long prompts are a few MB at most).
 const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Non-streamed responses are kept up to this size to read their token usage.
@@ -24,6 +26,13 @@ const MAX_JSON_SCAN: usize = 8 * 1024 * 1024;
 
 pub trait UpstreamSource: Send + Sync + 'static {
     fn upstream(&self) -> Upstream;
+    /// The model is down and a request wants it: start it if this is allowed (on-demand
+    /// mode). True while a start is triggered or under way.
+    fn wake(&self) -> bool {
+        false
+    }
+    /// A model request started or ended (idle tracking).
+    fn touch(&self) {}
 }
 
 impl UpstreamSource for crate::process::ServerManager {
@@ -121,6 +130,28 @@ async fn models(
         Upstream::Down => vec![],
     };
     Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+/// Wait until the model is ready: requests sent while it loads (or that started it,
+/// on demand) are held instead of failing. None = ready.
+async fn wait_ready(st: &AppState) -> Option<Response> {
+    let deadline = Instant::now() + LOAD_WAIT;
+    loop {
+        let up = st.upstream.upstream();
+        match &up {
+            Upstream::Ready { .. } => return None,
+            Upstream::Loading { .. } => {}
+            Upstream::Down => {
+                if !st.upstream.wake() {
+                    return unavailable(&up);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return unavailable(&up);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 fn unavailable(up: &Upstream) -> Option<Response> {
@@ -270,7 +301,8 @@ async fn completions(
         fail!(error(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be a JSON object."));
     }
     t.rec.stream = req["stream"] == Value::Bool(true);
-    if let Some(r) = unavailable(&st.upstream.upstream()) {
+    st.upstream.touch();
+    if let Some(r) = wait_ready(&st).await {
         fail!(r);
     }
 
@@ -337,12 +369,21 @@ mod tests {
     use super::*;
     use crate::keys::{KeyParams, UsageQuery};
     use std::sync::Mutex;
-    use std::time::Duration;
 
-    struct Fake(Mutex<Upstream>);
+    /// Upstream state, and what a request-triggered start (on demand) switches it to.
+    struct Fake(Mutex<Upstream>, Mutex<Option<Upstream>>);
     impl UpstreamSource for Fake {
         fn upstream(&self) -> Upstream {
             self.0.lock().unwrap().clone()
+        }
+        fn wake(&self) -> bool {
+            match self.1.lock().unwrap().take() {
+                Some(next) => {
+                    *self.0.lock().unwrap() = next;
+                    true
+                }
+                None => false,
+            }
         }
     }
 
@@ -394,7 +435,7 @@ mod tests {
     }
 
     async fn gateway(up: Upstream, max_waiting: usize, key: KeyParams, local_no_auth: bool) -> Gw {
-        let fake = Arc::new(Fake(Mutex::new(up)));
+        let fake = Arc::new(Fake(Mutex::new(up), Mutex::new(None)));
         let keys = Arc::new(KeyStore::in_memory());
         let secret = keys.create(key).unwrap().secret;
         let st = Arc::new(AppState {
@@ -568,6 +609,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_waits_for_a_loading_model() {
+        let port = fake_llama().await;
+        let g = gateway(Upstream::Loading { model: "m".into() }, 8, key("k"), false).await;
+        let fake = Arc::clone(&g.fake);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            *fake.0.lock().unwrap() = Upstream::Ready { port, model: "m".into() };
+        });
+        let t0 = Instant::now();
+        let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[tokio::test]
+    async fn on_demand_request_starts_the_model() {
+        let port = fake_llama().await;
+        let g = gateway(Upstream::Down, 8, key("k"), false).await;
+        *g.fake.1.lock().unwrap() = Some(Upstream::Loading { model: "m".into() });
+        let fake = Arc::clone(&g.fake);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            *fake.0.lock().unwrap() = Upstream::Ready { port, model: "m".into() };
+        });
+        let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
+        assert_eq!(r.status(), 200, "the request waited for the start it triggered");
+    }
+
+    #[tokio::test]
     async fn errors_are_openai_shaped() {
         let g = gateway(Upstream::Down, 8, key("k"), false).await;
         let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
@@ -575,10 +645,6 @@ mod tests {
         let v: Value = r.json().await.unwrap();
         assert_eq!(v["error"]["type"], "server_error");
 
-        *g.fake.0.lock().unwrap() = Upstream::Loading { model: "m".into() };
-        let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
-        assert_eq!(r.status(), 503);
-        assert_eq!(r.headers()["retry-after"], "5");
 
         let r = reqwest::Client::new()
             .post(format!("{}/v1/chat/completions", g.base))

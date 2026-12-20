@@ -2,10 +2,10 @@
 //! and launch-parameter suggestions for llama-server.
 
 mod detect;
-mod suggest;
+pub mod suggest;
 
 pub use detect::{cuda_version, detect, gpu_usage, process_ram_mb, process_vram_mb};
-pub use suggest::{suggest, ModelHint, Suggestion, NGL_ALL};
+pub use suggest::{kv_mb, suggest, vram_usable_mb, ModelHint, Suggestion, NGL_ALL};
 
 use serde::Serialize;
 

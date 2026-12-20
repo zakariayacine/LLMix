@@ -216,6 +216,11 @@ impl ServerManager {
         (self.emit)(Event::Status(self.status()));
     }
 
+    /// A message from LLMix itself in the server log.
+    pub fn note(&self, text: impl Into<String>) {
+        self.log(format!("[LLMix] {}", text.into()));
+    }
+
     fn log(&self, text: String) {
         let line = LogLine { ts: now_ms(), text };
         self.logs.lock().unwrap().push(line.clone());

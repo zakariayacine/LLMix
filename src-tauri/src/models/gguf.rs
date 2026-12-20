@@ -33,11 +33,17 @@ pub struct GgufInfo {
     pub full_attention_interval: Option<u32>,
     /// `split.count` when the model is split in several files.
     pub split_count: Option<u32>,
+    /// Built-in multi-token-prediction layers (`{arch}.nextn_predict_layers`): enables `--spec-type draft-mtp`.
+    pub nextn_predict_layers: Option<u32>,
 }
 
 impl GgufInfo {
     pub fn is_moe(&self) -> bool {
         self.expert_count.unwrap_or(0) > 1
+    }
+
+    pub fn has_mtp(&self) -> bool {
+        self.nextn_predict_layers.unwrap_or(0) > 0
     }
 
     /// KV-cache bytes per token for q8_0 K and V (≈ 1.0625 byte / element),
@@ -264,6 +270,7 @@ pub fn read_info(reader: impl Read) -> Result<GgufInfo, GgufError> {
                 "expert_count" => info.expert_count = n.map(|v| v as u32),
                 "expert_used_count" => info.expert_used_count = n.map(|v| v as u32),
                 "full_attention_interval" => info.full_attention_interval = n.map(|v| v as u32),
+                "nextn_predict_layers" => info.nextn_predict_layers = n.map(|v| v as u32),
                 _ => {}
             }
         }

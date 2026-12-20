@@ -78,15 +78,39 @@ pub struct ModelEntry {
 
 impl ModelEntry {
     fn compute_hint(&self) -> ModelHint {
-        let info = self.info.as_ref();
-        ModelHint {
-            size_mb: Some(self.size_bytes / (1024 * 1024)),
-            n_layers: info.and_then(|i| i.block_count),
-            is_moe: info.is_some_and(GgufInfo::is_moe) || looks_moe(&self.name),
-            kv_bytes_per_token: info.and_then(GgufInfo::kv_bytes_per_token_q8),
-            context_length: info.and_then(|i| i.context_length),
-        }
+        hint_from(self.size_bytes, self.info.as_ref(), &self.name)
     }
+}
+
+pub fn hint_from(size_bytes: u64, info: Option<&GgufInfo>, name: &str) -> ModelHint {
+    ModelHint {
+        size_mb: Some(size_bytes / (1024 * 1024)),
+        n_layers: info.and_then(|i| i.block_count),
+        is_moe: info.is_some_and(GgufInfo::is_moe) || looks_moe(name),
+        kv_bytes_per_token: info.and_then(GgufInfo::kv_bytes_per_token_q8),
+        context_length: info.and_then(|i| i.context_length),
+        has_mtp: info.is_some_and(GgufInfo::has_mtp),
+    }
+}
+
+/// Every file of the model whose first part is path (split parts next to it).
+pub fn model_files(path: &Path) -> Vec<PathBuf> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    match parse_split(&stem) {
+        Some((base, _, total)) => {
+            (1..=total).map(|i| dir.join(format!("{base}-{i:05}-of-{total:05}.gguf"))).collect()
+        }
+        None => vec![path.to_path_buf()],
+    }
+}
+
+/// Launch hint for the model at path (header metadata + total size of all parts).
+pub fn hint_for_path(path: &Path) -> ModelHint {
+    let size: u64 = model_files(path).iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let info = gguf::read_file(path).ok();
+    let name = path.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    hint_from(size, info.as_ref(), &name)
 }
 
 /// "Qwen4-35B-A3B" style names: total-B then active-B → Mixture of Experts.

@@ -243,7 +243,24 @@ export interface Prefs {
   close_to_tray: boolean;
   autostart_model: boolean;
   ui_mode: UiMode;
+  on_demand: boolean;
+  idle_unload_min: number;
+  preload: boolean;
   launch_at_login: boolean;
+}
+
+export interface AutoView {
+  params: Params;
+  notes: string[];
+  command_line: string;
+}
+
+export interface PreloadStatus {
+  model: string | null;
+  done_bytes: number;
+  total_bytes: number;
+  running: boolean;
+  finished: boolean;
 }
 
 export interface BenchRequest {
@@ -286,6 +303,8 @@ export interface BenchProgress {
 }
 
 export const api = {
+  autoSettings: () => invoke<AutoView>("auto_settings"),
+  preloadStatus: () => invoke<PreloadStatus>("preload_status"),
   benchStart: (req: BenchRequest) => invoke<void>("bench_start", { req }),
   benchCancel: () => invoke<void>("bench_cancel"),
   benchProgress: () => invoke<BenchProgress>("bench_progress"),

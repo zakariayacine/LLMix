@@ -185,7 +185,7 @@ onMounted(() => act(() => load()));
           v-model="draft.params.load_mode"
           label="Chargement"
           flag="-lm"
-          :options="['auto', 'none']"
+          :options="['auto', 'none', 'mmap', 'mlock', 'mmap+mlock', 'dio']"
           hint="none : pas de mmap, le modèle est lu en RAM au démarrage"
         />
         <OptSelect

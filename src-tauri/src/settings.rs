@@ -35,6 +35,13 @@ pub struct AppPrefs {
     pub autostart_model: bool,
     /// Interface mode: "normal" (automatic settings) or "expert" (every parameter).
     pub ui_mode: UiMode,
+    /// The first API request starts the model when it is stopped.
+    pub on_demand: bool,
+    /// On demand: stop the model after this many idle minutes (0 = never).
+    pub idle_unload_min: u32,
+    /// Read the selected model in the background at low priority so that it sits in the
+    /// Windows file cache: the next (memory-mapped) start skips the disk.
+    pub preload: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -49,7 +56,14 @@ pub enum UiMode {
 
 impl Default for AppPrefs {
     fn default() -> Self {
-        Self { close_to_tray: true, autostart_model: false, ui_mode: UiMode::Normal }
+        Self {
+            close_to_tray: true,
+            autostart_model: false,
+            ui_mode: UiMode::Normal,
+            on_demand: false,
+            idle_unload_min: 15,
+            preload: true,
+        }
     }
 }
 

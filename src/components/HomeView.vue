@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
-import { api, gb, type EngineStatus, type Settings } from "../lib/api";
+import { computed, onMounted, onUnmounted, ref, watch } from "vue";
+import { api, gb, type AutoView, type EngineStatus, type PreloadStatus, type Settings } from "../lib/api";
 import { fmtDuration, refreshGateway, server, serverLive, serverState, STATE_LABEL, tps } from "../lib/server";
 import { go, ui } from "../lib/ui";
 
@@ -9,6 +9,30 @@ const engine = ref<EngineStatus | null>(null);
 const busy = ref(false);
 const error = ref("");
 const copied = ref("");
+const auto = ref<AutoView | null>(null);
+const preload = ref<PreloadStatus | null>(null);
+let preloadTimer: number | undefined;
+
+const preloadPct = computed(() => {
+  const p = preload.value;
+  if (!p || !p.total_bytes || !(p.running || p.finished)) return null;
+  return Math.min(100, Math.round((p.done_bytes / p.total_bytes) * 100));
+});
+
+async function loadAuto() {
+  auto.value = null;
+  if (ui.mode !== "normal" || !settings.value?.model_path) return;
+  try {
+    auto.value = await api.autoSettings();
+  } catch {
+    auto.value = null;
+  }
+}
+
+async function pollPreload() {
+  preload.value = await api.preloadStatus();
+  if (preload.value.running) preloadTimer = window.setTimeout(pollPreload, 1500);
+}
 
 const st = computed(() => server.status);
 const modelName = computed(() => {
@@ -57,7 +81,11 @@ async function copy(text: string, what: string) {
 onMounted(async () => {
   [settings.value, engine.value] = await Promise.all([api.getSettings(), api.engineStatus()]);
   await refreshGateway();
+  loadAuto();
+  pollPreload();
 });
+onUnmounted(() => clearTimeout(preloadTimer));
+watch(() => ui.mode, loadAuto);
 </script>
 
 <template>
@@ -91,6 +119,17 @@ onMounted(async () => {
         <button v-else class="big start" @click="go('models')">Choisir un modèle</button>
       </template>
     </div>
+    <p v-if="serverState === 'stopped' && preloadPct !== null" class="muted small full">
+      <template v-if="preload?.finished">Modèle en cache mémoire : le prochain démarrage évite le disque.</template>
+      <template v-else>Préchargement en mémoire… {{ preloadPct }} %</template>
+    </p>
+    <details v-if="auto" class="full auto">
+      <summary>Réglages calculés pour ce PC</summary>
+      <ul>
+        <li v-for="n in auto.notes" :key="n">{{ n }}</li>
+      </ul>
+      <pre class="code">{{ auto.command_line }}</pre>
+    </details>
     <p v-if="error" class="error pre full">{{ error }}</p>
     <p v-else-if="serverState === 'crashed' && st?.error" class="error full">{{ st.error }}</p>
   </section>
@@ -162,6 +201,8 @@ h2 { margin: 0; font-size: 1.05rem; }
 .url-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
 .url { font-size: 0.95rem; background: var(--code); padding: 6px 10px; border-radius: 6px; }
 details { margin-top: 12px; }
+.auto { margin-top: 0; }
+.auto ul { margin: 8px 0; padding-left: 18px; font-size: 0.85rem; color: var(--muted); }
 summary { cursor: pointer; color: var(--muted); font-size: 0.88rem; }
 .code { background: var(--code); padding: 10px 12px; border-radius: 6px; font-size: 0.8rem; white-space: pre-wrap; word-break: break-all; }
 .small-btn { font-size: 0.82rem; padding: 3px 10px; }

@@ -122,8 +122,8 @@ pub fn update_tray(app: &AppHandle, s: &ServerStatus) {
 pub async fn start_model(app: &AppHandle) -> Result<ServerStatus, String> {
     let settings = app.state::<Arc<SettingsStore>>().inner().clone();
     let engine = app.state::<Arc<EngineManager>>().inner().clone();
-    let launch = crate::commands::server::resolve(&settings, &engine).await?;
-    app.state::<Arc<ServerManager>>().start(launch)
+    let r = crate::commands::server::resolve(&settings, &engine).await?;
+    crate::commands::server::start_resolved(app.state::<Arc<ServerManager>>().inner(), r)
 }
 
 // ---------- preferences ----------

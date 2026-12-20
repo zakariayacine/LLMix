@@ -12,20 +12,20 @@ use super::HardwareInfo;
 pub const NGL_ALL: u32 = 999;
 
 /// VRAM kept free for the Windows desktop, CUDA context and driver.
-const VRAM_RESERVE_MB: u64 = 600;
+pub(crate) const VRAM_RESERVE_MB: u64 = 600;
 /// Margin kept on top of what is currently free (VRAM usage fluctuates).
-const VRAM_FREE_MARGIN_MB: u64 = 300;
+pub(crate) const VRAM_FREE_MARGIN_MB: u64 = 300;
 /// llama.cpp compute buffers (scales with -ub; 256-512 → ~1-1.5 GB).
-const COMPUTE_BUFFER_MB: u64 = 1500;
+pub(crate) const COMPUTE_BUFFER_MB: u64 = 1500;
 /// KV cache cost per 1024 tokens with q8_0 K/V on a modern GQA model (conservative).
 const KV_MB_PER_1K_CTX: u64 = 64;
 /// Share of an MoE model's weights that stays on GPU with --cpu-moe
 /// (attention, shared experts, embeddings). Conservative upper bound.
-const MOE_GPU_SHARE: f64 = 0.12;
+pub(crate) const MOE_GPU_SHARE: f64 = 0.12;
 /// Context sizes tried, largest first. 16k is the default ceiling: bigger is opt-in.
 const CTX_TIERS: [u32; 3] = [16384, 8192, 4096];
 /// RAM kept for Windows + other apps.
-const RAM_RESERVE_MB: u64 = 6144;
+pub(crate) const RAM_RESERVE_MB: u64 = 6144;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ModelHint {
@@ -41,6 +41,9 @@ pub struct ModelHint {
     /// Training context length: no point suggesting more.
     #[serde(default)]
     pub context_length: Option<u64>,
+    /// Built-in MTP layers: speculative decoding without a draft model.
+    #[serde(default)]
+    pub has_mtp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -88,6 +91,18 @@ impl CtxPicker {
     }
 }
 
+/// KV-cache size (MiB) of model for ctx tokens with q8_0 K/V.
+pub fn kv_mb(model: &ModelHint, ctx: u32) -> u64 {
+    CtxPicker::new(model).kv_mb(ctx)
+}
+
+/// VRAM usable for llama-server on gpu right now (free minus margins), in MiB.
+pub fn vram_usable_mb(gpu: &super::GpuInfo) -> i64 {
+    gpu.vram_total_mb
+        .saturating_sub(VRAM_RESERVE_MB)
+        .min(gpu.vram_free_mb.saturating_sub(VRAM_FREE_MARGIN_MB)) as i64
+}
+
 pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
     let mut notes = Vec::new();
     // llama.cpp scales best on physical cores; hyper-threads hurt token generation,
@@ -117,10 +132,7 @@ pub fn suggest(hw: &HardwareInfo, model: &ModelHint) -> Suggestion {
     };
 
     // What is really free now (desktop, browser…) minus a small margin, capped by total - reserve.
-    let usable = gpu
-        .vram_total_mb
-        .saturating_sub(VRAM_RESERVE_MB)
-        .min(gpu.vram_free_mb.saturating_sub(VRAM_FREE_MARGIN_MB)) as i64;
+    let usable = vram_usable_mb(gpu);
     if gpu.vram_used_mb > VRAM_RESERVE_MB {
         notes.push(format!(
             "{} Mo de VRAM déjà utilisés par d'autres applications, pris en compte.",
@@ -210,7 +222,7 @@ mod tests {
     }
 
     // Qwen 35B-A3B UD-Q4_K_M is ~21 GB.
-    const QWEN_MOE: ModelHint = ModelHint { size_mb: Some(21_500), n_layers: Some(48), is_moe: true, kv_bytes_per_token: None, context_length: None };
+    const QWEN_MOE: ModelHint = ModelHint { size_mb: Some(21_500), n_layers: Some(48), is_moe: true, kv_bytes_per_token: None, context_length: None, has_mtp: false };
 
     #[test]
     fn rtx_3070ti_moe_matches_reference_profile() {
@@ -230,7 +242,7 @@ mod tests {
 
     #[test]
     fn small_model_fits_fully_on_gpu() {
-        let m = ModelHint { size_mb: Some(4_500), n_layers: Some(32), is_moe: false, kv_bytes_per_token: None, context_length: None };
+        let m = ModelHint { size_mb: Some(4_500), n_layers: Some(32), is_moe: false, kv_bytes_per_token: None, context_length: None, has_mtp: false };
         let s = suggest(&hw(Some(8192), 65536, 8), &m);
         assert_eq!(s.ngl, NGL_ALL);
         assert!(!s.cpu_moe);
@@ -238,7 +250,7 @@ mod tests {
 
     #[test]
     fn dense_model_partial_offload() {
-        let m = ModelHint { size_mb: Some(16_000), n_layers: Some(40), is_moe: false, kv_bytes_per_token: None, context_length: None };
+        let m = ModelHint { size_mb: Some(16_000), n_layers: Some(40), is_moe: false, kv_bytes_per_token: None, context_length: None, has_mtp: false };
         let s = suggest(&hw(Some(8192), 65536, 8), &m);
         assert!(!s.cpu_moe);
         assert!(s.ngl > 0 && s.ngl < 40, "ngl was {}", s.ngl);
@@ -283,6 +295,7 @@ mod tests {
             is_moe: true,
             kv_bytes_per_token: Some(11_968),
             context_length: Some(1_048_576),
+            has_mtp: true,
         };
         let mut h = hw(Some(8192), 65536, 24);
         h.cpu_performance_cores = Some(8);

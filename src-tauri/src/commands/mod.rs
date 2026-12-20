@@ -49,8 +49,15 @@ pub async fn scan_models(settings: SettingsState<'_>, dir: String) -> Result<Vec
 }
 
 #[tauri::command]
-pub fn select_model(settings: SettingsState<'_>, path: Option<String>) -> Result<Settings, String> {
-    settings.update(|s| s.model_path = path).map_err(|e| e.to_string())
+pub fn select_model(
+    settings: SettingsState<'_>,
+    sup: State<'_, Arc<crate::supervisor::Supervisor>>,
+    path: Option<String>,
+) -> Result<Settings, String> {
+    let s = settings.update(|s| s.model_path = path).map_err(|e| e.to_string())?;
+    let sup = sup.inner().clone();
+    std::thread::spawn(move || sup.preload_selected());
+    Ok(s)
 }
 
 // ---------- hardware ----------

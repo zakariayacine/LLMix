@@ -241,8 +241,8 @@ impl BenchManager {
                 p.message = Some("Relance du modèle actif…".into());
             });
             match crate::commands::server::resolve(&deps.settings, &deps.engine).await {
-                Ok(launch) => {
-                    let _ = deps.server.start(launch);
+                Ok(r) => {
+                    let _ = crate::commands::server::start_resolved(&deps.server, r);
                 }
                 Err(e) => eprintln!("LLMix: could not restore the model after the benchmark: {e}"),
             }
@@ -294,7 +294,7 @@ impl BenchManager {
         id: &str,
         r: &mut BenchResult,
     ) -> Result<(), String> {
-        let launch = crate::commands::server::resolve_profile(&deps.settings, &deps.engine, Some(id)).await?;
+        let launch = crate::commands::server::resolve_profile(&deps.settings, &deps.engine, Some(id)).await?.launch;
         r.profile_name = launch.profile.clone();
         r.model = crate::process::model_alias(&launch.model);
         r.args = launch.args.join(" ");

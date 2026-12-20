@@ -1,5 +1,6 @@
 mod admin;
 mod bench;
+mod calibrate;
 mod commands;
 mod desktop;
 mod engine;
@@ -7,9 +8,11 @@ mod gateway;
 mod hw;
 mod keys;
 mod models;
+mod preload;
 mod process;
 mod profiles;
 mod settings;
+mod supervisor;
 
 use std::sync::Arc;
 
@@ -39,10 +42,16 @@ pub fn run() {
             app.manage(Arc::new(SettingsStore::load(cfg)));
             let prefs = app.state::<Arc<SettingsStore>>().get().app;
 
+            let preloader = preload::Preloader::new();
+            app.manage(Arc::clone(&preloader));
             let handle = app.handle().clone();
             let server = ServerManager::new(move |e| {
                 let _ = match e {
                     Event::Status(s) => {
+                        // llama-server reads the files itself now: no competing reads.
+                        if s.state == process::State::Starting {
+                            preloader.cancel();
+                        }
                         desktop::update_tray(&handle, &s);
                         handle.emit("server-status", s)
                     }
@@ -57,7 +66,10 @@ pub fn run() {
             app.manage(Arc::clone(&keys));
             let auth = Arc::new(admin::AdminAuth::new(Arc::clone(&keys)));
             app.manage(Arc::clone(&auth));
-            let gateway = Gateway::new(server, keys, auth);
+            let sup = supervisor::Supervisor::new(app.handle().clone(), Arc::clone(&server));
+            app.manage(Arc::clone(&sup));
+            sup.spawn_idle_watch();
+            let gateway = Gateway::new(sup.clone(), keys, auth);
             let cfg = app.state::<Arc<SettingsStore>>().get().gateway;
             let g = Arc::clone(&gateway);
             tauri::async_runtime::spawn(async move { g.apply(cfg).await });
@@ -77,6 +89,10 @@ pub fn run() {
                         eprintln!("LLMix: automatic model start failed: {e}");
                     }
                 });
+            } else {
+                // Model stopped at startup: warm the file cache so the first start is fast.
+                let s = Arc::clone(&sup);
+                std::thread::spawn(move || s.preload_selected());
             }
             Ok(())
         })
@@ -105,6 +121,8 @@ pub fn run() {
             server::server_status,
             server::server_logs,
             server::server_stats,
+            server::auto_settings,
+            server::preload_status,
             commands::gateway::gateway_status,
             commands::gateway::gateway_apply,
             commands::gateway::admin_info,

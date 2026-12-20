@@ -102,9 +102,9 @@ onMounted(async () => {
         <BenchPanel v-else-if="ui.page === 'bench'" />
         <ServerPanel v-else-if="ui.page === 'server'" />
         <template v-else-if="ui.page === 'settings'">
+          <PrefsPanel />
           <GatewayPanel />
           <AdminPanel />
-          <PrefsPanel />
           <EnginePanel />
           <HardwarePanel v-if="ui.mode === 'expert'" />
         </template>

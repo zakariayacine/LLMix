@@ -15,6 +15,8 @@ pub const SPEC_TYPES: [&str; 13] = [
     "draft-dflash2", "draft-lilicorr", "ngram-simple", "ngram-map-k", "ngram-map-k4v",
     "ngram-mod", "ngram-cache",
 ];
+/// `-lm` values of llama-server.
+pub const LOAD_MODES: [&str; 6] = ["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"];
 /// Spec types that need a separate draft model file (`-md`).
 const SPEC_NEEDS_DRAFT: [&str; 6] =
     ["draft-simple", "draft-eagle3", "draft-dflash", "draft-dspark", "draft-dflash2", "draft-lilicorr"];
@@ -43,7 +45,7 @@ pub struct Params {
     pub cache_type_v: Option<String>,
     /// -fa on|off|auto
     pub flash_attn: Option<String>,
-    /// -lm auto|none
+    /// -lm auto|none|mmap|mlock|mmap+mlock|dio
     pub load_mode: Option<String>,
     /// -fit on|off
     pub fit: Option<String>,
@@ -157,7 +159,7 @@ impl Params {
         one_of("Cache K", &self.cache_type_k, &KV_TYPES, &mut errors);
         one_of("Cache V", &self.cache_type_v, &KV_TYPES, &mut errors);
         one_of("Flash attention", &self.flash_attn, &["on", "off", "auto"], &mut errors);
-        one_of("Mode de chargement", &self.load_mode, &["auto", "none"], &mut errors);
+        one_of("Mode de chargement", &self.load_mode, &LOAD_MODES, &mut errors);
         one_of("Fit", &self.fit, &["on", "off"], &mut errors);
         one_of("Décodage spéculatif", &self.spec_type, &SPEC_TYPES, &mut errors);
 
