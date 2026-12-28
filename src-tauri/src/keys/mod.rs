@@ -558,8 +558,9 @@ mod tests {
         assert!(s.get(k.id).unwrap().unwrap().last_used_at.is_some());
 
         let mut wrong = c.secret.clone();
-        wrong.pop();
-        wrong.push('x');
+        // Always a different last character: the random key may already end with 'x'.
+        let last = wrong.pop();
+        wrong.push(if last == Some('x') { 'y' } else { 'x' });
         assert_eq!(s.authenticate(&wrong), Err(AuthError::Invalid));
         assert_eq!(s.authenticate("sk-whatever"), Err(AuthError::Invalid));
     }
