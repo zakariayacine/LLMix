@@ -33,14 +33,39 @@ fn model_path(settings: &SettingsStore) -> Result<String, String> {
     Ok(model)
 }
 
-/// Automatic settings for the selected model on this machine.
-pub async fn auto_for(model: &str) -> Result<AutoSettings, String> {
-    let model = model.to_string();
-    blocking(move || {
-        let hint = crate::models::hint_for_path(std::path::Path::new(&model));
-        Ok(calibrate::auto_settings(&hw::detect(), &hint))
+/// Automatic settings for the selected model on this machine. The context size comes from
+/// the engine's own memory estimate when available, else from rough rules.
+/// `reclaim_mb`: VRAM held by our running llama-server, free again at the next start.
+pub async fn auto_for(engine: &EngineManager, model: &str, reclaim_mb: u64) -> Result<AutoSettings, String> {
+    let path = model.to_string();
+    let (hw, hint) = blocking(move || {
+        let mut hw = hw::detect();
+        if let Some(i) = hw.main_gpu().map(|g| g.index)
+            && let Some(g) = hw.gpus.iter_mut().find(|g| g.index == i)
+        {
+            let back = reclaim_mb.min(g.vram_used_mb);
+            g.vram_used_mb -= back;
+            g.vram_free_mb += back;
+        }
+        Ok((hw, crate::models::hint_for_path(std::path::Path::new(&path))))
     })
-    .await
+    .await?;
+    let auto = calibrate::auto_settings(&hw, &hint);
+    for p in calibrate::candidates(&auto, &hw, &hint) {
+        let ctx = p.ctx.unwrap_or_default();
+        match engine.estimate_vram(&p.to_args(model, 1)).await {
+            Ok(est) => {
+                if let Some(a) = calibrate::with_estimate(&auto, &hw, ctx, est) {
+                    return Ok(a);
+                }
+            }
+            Err(e) => {
+                eprintln!("LLMix: no VRAM estimate, using the rough rules: {e}");
+                break;
+            }
+        }
+    }
+    Ok(auto)
 }
 
 /// Resolve the launch from the interface mode: automatic settings in normal mode,
@@ -66,7 +91,7 @@ pub async fn resolve_profile(
     let active = profile_id.map(str::to_string).or(s.active_profile.clone()).unwrap_or_else(|| "8gb".into());
 
     if active == AUTO_ID {
-        let mut auto = auto_for(&model).await?.params;
+        let mut auto = auto_for(engine, &model, 0).await?.params;
         // Settings unknown to this llama-server build are dropped, not fatal.
         let unknown = engine.validate_args(&auto.to_args(&model, threads)).await.map_err(|e| e.to_string())?;
         calibrate::strip_unknown(&mut auto, &unknown);
@@ -153,8 +178,11 @@ pub async fn server_restart(
     engine: Engine<'_>,
     server: Server<'_>,
 ) -> Result<ServerStatus, String> {
-    let r = resolve(settings.inner(), engine.inner()).await?;
+    // Check first, so that an invalid setting does not stop a working model.
+    resolve(settings.inner(), engine.inner()).await?;
     server.stop_async().await;
+    // Then size the automatic settings with the VRAM the old process has just freed.
+    let r = resolve(settings.inner(), engine.inner()).await?;
     start_resolved(server.inner(), r)
 }
 
@@ -183,9 +211,16 @@ pub struct AutoView {
 
 /// The automatic settings for the selected model, for display (and to copy into a profile).
 #[tauri::command]
-pub async fn auto_settings(settings: SettingsState<'_>, engine: Engine<'_>) -> Result<AutoView, String> {
+pub async fn auto_settings(
+    settings: SettingsState<'_>,
+    engine: Engine<'_>,
+    server: Server<'_>,
+) -> Result<AutoView, String> {
     let model = model_path(settings.inner())?;
-    let a = auto_for(&model).await?;
+    let s = server.inner().clone();
+    let stats = blocking(move || Ok(s.stats())).await?;
+    let ours = stats.vram_process_mb.or(stats.vram_delta_mb).unwrap_or(0);
+    let a = auto_for(engine.inner(), &model, ours).await?;
     let threads = a.params.threads.unwrap_or(1);
     let mut params = a.params;
     let exe = match engine.server_exe() {

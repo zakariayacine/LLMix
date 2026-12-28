@@ -12,6 +12,7 @@
 
 use serde::Serialize;
 
+use crate::engine::VramEstimate;
 use crate::hw::{self, HardwareInfo, ModelHint, NGL_ALL};
 use crate::profiles::Params;
 
@@ -22,6 +23,14 @@ pub const AUTO_NAME: &str = "Automatique";
 /// GPU expert cache bounds (MiB): below the minimum it is not worth it.
 const MOE_CACHE_MIN_MB: i64 = 256;
 const MOE_CACHE_MAX_MB: i64 = 4096;
+
+/// Context sizes tried with the engine's own memory estimate, largest first.
+/// 128k is the ceiling: enough for agents, and beyond it prompts take very long to read.
+const CTX_TIERS: [u32; 8] = [131_072, 98_304, 65_536, 49_152, 32_768, 16_384, 8_192, 4_096];
+/// Up to this context size, more context is worth losing the expert cache.
+const CTX_BEFORE_CACHE: u32 = 32_768;
+/// Fixed part of the draft-mtp overhead (MiB); the rest follows the main context.
+const MTP_BASE_MB: u64 = 100;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AutoSettings {
@@ -77,7 +86,7 @@ pub fn auto_settings(hw: &HardwareInfo, model: &ModelHint) -> AutoSettings {
         if cache >= MOE_CACHE_MIN_MB {
             p.moe_cache_mib = Some(cache as u32);
             p.moe_cache_cpu_share = Some(0.9);
-            notes.push(format!("Cache GPU des experts MoE : {cache} Mo (VRAM restante)."));
+            notes.push(cache_note(cache));
         }
     }
 
@@ -88,6 +97,63 @@ pub fn auto_settings(hw: &HardwareInfo, model: &ModelHint) -> AutoSettings {
     }
 
     AutoSettings { params: p, notes }
+}
+
+/// Arguments sets to measure with the engine, largest context first. Empty when the
+/// measure does not apply (no GPU, or a dense model only partly on the GPU).
+pub fn candidates(auto: &AutoSettings, hw: &HardwareInfo, model: &ModelHint) -> Vec<Params> {
+    let p = &auto.params;
+    let whole = p.cpu_moe || p.ngl == Some(NGL_ALL);
+    if hw.main_gpu().is_none() || !whole || model.size_mb.is_none() {
+        return Vec::new();
+    }
+    let max = model.context_length.unwrap_or(CTX_TIERS[5] as u64);
+    CTX_TIERS
+        .iter()
+        .filter(|&&c| c as u64 <= max)
+        .map(|&c| Params {
+            ctx: Some(c),
+            // Not known to the estimate tool, or sized afterwards from the result.
+            moe_cache_mib: None,
+            moe_cache_cpu_share: None,
+            spec_type: None,
+            spec_draft_n_max: None,
+            fit: None,
+            ..p.clone()
+        })
+        .collect()
+}
+
+/// Settings with context `ctx` if its measured need fits in the free VRAM.
+pub fn with_estimate(auto: &AutoSettings, hw: &HardwareInfo, ctx: u32, est: VramEstimate) -> Option<AutoSettings> {
+    let mut need = est.model + est.context + est.compute;
+    if auto.params.spec_type.is_some() {
+        // The MTP layers run in a context of their own (about 380 MiB measured at 16k).
+        need += MTP_BASE_MB + est.compute + est.context / 8;
+    }
+    let left = hw::vram_usable_mb(hw.main_gpu()?) - need as i64;
+    let cache = (left.min(MOE_CACHE_MAX_MB) / 64) * 64;
+    let has_cache = auto.params.cpu_moe && cache >= MOE_CACHE_MIN_MB;
+    if left < 0 || (auto.params.cpu_moe && !has_cache && ctx > CTX_BEFORE_CACHE) {
+        return None;
+    }
+
+    let mut out = auto.clone();
+    out.params.ctx = Some(ctx);
+    out.params.moe_cache_mib = has_cache.then_some(cache as u32);
+    out.params.moe_cache_cpu_share = has_cache.then_some(0.9);
+    out.notes.retain(|n| !n.starts_with(CACHE_NOTE) && !n.starts_with("VRAM très juste"));
+    out.notes.push(format!("Contexte de {ctx} tokens : {need} Mo de VRAM nécessaires d'après le moteur."));
+    if has_cache {
+        out.notes.push(cache_note(cache));
+    }
+    Some(out)
+}
+
+const CACHE_NOTE: &str = "Cache GPU des experts MoE";
+
+fn cache_note(mb: i64) -> String {
+    format!("{CACHE_NOTE} : {mb} Mo (VRAM restante).")
 }
 
 /// Safer variants tried in order when the automatic settings fail to load.
@@ -108,6 +174,10 @@ pub fn fallbacks(p: &Params) -> Vec<(Params, &'static str)> {
         cur.ctx = Some(c / 2);
         cur.load_mode = None;
         out.push((cur.clone(), "contexte réduit, chargement standard"));
+        if c / 2 > 16_384 {
+            cur.ctx = Some(16_384);
+            out.push((cur.clone(), "contexte de 16 384 tokens"));
+        }
     }
     out
 }
@@ -184,6 +254,41 @@ mod tests {
         let cache = p.moe_cache_mib.expect("VRAM left for the expert cache");
         assert!((256..=4096).contains(&cache) && cache.is_multiple_of(64), "{cache}");
         assert!(p.check().0.is_empty(), "{:?}", p.check().0);
+    }
+
+    /// Values printed by llama-fit-params for the real Qwen4-35B-A3B Q4_K_M.
+    const EST_128K: VramEstimate = VramEstimate { model: 2423, context: 1768, compute: 507 };
+
+    #[test]
+    fn measured_need_unlocks_a_128k_context_on_8gb() {
+        let hw = machine(6300);
+        let auto = auto_settings(&hw, &qwen_moe());
+        let c = candidates(&auto, &hw, &qwen_moe());
+        assert_eq!(c[0].ctx, Some(131_072));
+        assert!(c.iter().all(|p| p.spec_type.is_none() && p.moe_cache_mib.is_none()));
+        let a = with_estimate(&auto, &hw, 131_072, EST_128K).expect("fits");
+        assert_eq!(a.params.ctx, Some(131_072));
+        let cache = a.params.moe_cache_mib.expect("room for the expert cache");
+        assert!((256..=640).contains(&cache), "{cache}");
+        assert_eq!(a.params.spec_type.as_deref(), Some("draft-mtp"));
+        assert_eq!(a.notes.iter().filter(|n| n.starts_with(CACHE_NOTE)).count(), 1);
+        assert_eq!(fallbacks(&a.params).last().unwrap().0.ctx, Some(16_384));
+    }
+
+    #[test]
+    fn large_context_is_refused_when_vram_is_busy() {
+        let hw = machine(5000);
+        let auto = auto_settings(&hw, &qwen_moe());
+        assert!(with_estimate(&auto, &hw, 131_072, EST_128K).is_none());
+    }
+
+    #[test]
+    fn candidates_respect_training_context_and_partial_offload() {
+        let hw = machine(7000);
+        let small = ModelHint { context_length: Some(40_000), ..qwen_moe() };
+        assert_eq!(candidates(&auto_settings(&hw, &small), &hw, &small)[0].ctx, Some(32_768));
+        let dense = ModelHint { size_mb: Some(16_000), n_layers: Some(40), ..Default::default() };
+        assert!(candidates(&auto_settings(&hw, &dense), &hw, &dense).is_empty());
     }
 
     #[test]

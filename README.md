@@ -61,7 +61,8 @@ L'*Accueil* affiche un guide **Premiers pas** qui coche chaque étape au fur et 
 Le sélecteur en bas à gauche choisit le mode :
 
 - **Normal** (par défaut) : LLMix calcule tous les réglages d'après le matériel et le modèle — threads sur
-  les cœurs performance, contexte selon la VRAM libre, `--cpu-moe` et cache GPU des experts dimensionné sur
+  les cœurs performance, contexte jusqu'à 131 072 tokens selon la VRAM libre (besoin
+  mesuré par `llama-fit-params`, fourni avec le moteur), `--cpu-moe` et cache GPU des experts dimensionné sur
   la VRAM restante pour un MoE, cache KV `q8_0`, chargement `mmap` si le modèle tient en RAM,
   `--spec-type draft-mtp` si le modèle a des couches MTP. Les options inconnues du moteur installé sont
   retirées ; si le modèle ne se charge pas, des variantes plus prudentes sont essayées automatiquement.

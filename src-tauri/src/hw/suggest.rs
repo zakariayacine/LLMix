@@ -22,7 +22,8 @@ const KV_MB_PER_1K_CTX: u64 = 64;
 /// Share of an MoE model's weights that stays on GPU with --cpu-moe
 /// (attention, shared experts, embeddings). Conservative upper bound.
 pub(crate) const MOE_GPU_SHARE: f64 = 0.12;
-/// Context sizes tried, largest first. 16k is the default ceiling: bigger is opt-in.
+/// Context sizes tried, largest first. 16k is the ceiling for these rough estimates:
+/// `calibrate` goes higher when the engine itself measures the memory needed.
 const CTX_TIERS: [u32; 3] = [16384, 8192, 4096];
 /// RAM kept for Windows + other apps.
 pub(crate) const RAM_RESERVE_MB: u64 = 6144;

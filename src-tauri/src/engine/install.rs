@@ -14,6 +14,7 @@ use super::github::{self, Asset, BuildChoice, Channel};
 use super::EngineError;
 
 const SERVER_EXE: &str = "llama-server.exe";
+const FIT_EXE: &str = "llama-fit-params.exe";
 const STATE_FILE: &str = "state.json";
 const FLAGS_FILE: &str = "flags.txt";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -307,6 +308,40 @@ impl EngineManager {
     pub async fn validate_args(&self, args: &[String]) -> Result<Vec<String>, EngineError> {
         Ok(unknown_flags(args, &self.flags().await?))
     }
+
+    /// VRAM (MiB) that llama.cpp says these launch arguments need, computed by the
+    /// `llama-fit-params` tool shipped with the engine: nothing is loaded.
+    pub async fn estimate_vram(&self, args: &[String]) -> Result<VramEstimate, EngineError> {
+        let exe = self.server_exe()?.with_file_name(FIT_EXE);
+        if !exe.is_file() {
+            return Err(EngineError::Other(format!("{FIT_EXE} absent de ce build")));
+        }
+        let mut a: Vec<&str> = args.iter().map(String::as_str).collect();
+        a.extend(["-fitp", "on"]);
+        let out = run_capture(&exe, &a).await?;
+        parse_estimate(&out).ok_or_else(|| EngineError::Other(format!("sortie {FIT_EXE} inattendue")))
+    }
+}
+
+/// Memory needed on the GPU, in MiB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VramEstimate {
+    pub model: u64,
+    pub context: u64,
+    pub compute: u64,
+}
+
+/// Reads the `CUDA0 <model> <context> <compute>` line.
+fn parse_estimate(out: &str) -> Option<VramEstimate> {
+    out.lines().find_map(|l| {
+        let mut t = l.split_whitespace();
+        if !t.next()?.starts_with("CUDA") {
+            return None;
+        }
+        let v: Vec<u64> = t.map_while(|x| x.parse().ok()).collect();
+        let [model, context, compute] = v[..] else { return None };
+        Some(VramEstimate { model, context, compute })
+    })
 }
 
 /// Stream an asset to `dir`, verifying size and SHA-256.
@@ -490,6 +525,14 @@ mod tests {
         assert_eq!(back.dir, before.dir);
         assert_eq!(m.status().previous.map(|p| p.dir), Some(nightly.dir));
         println!("rolled back to {}", back.tag);
+    }
+
+    #[test]
+    fn vram_estimate_is_read_from_the_cuda_line() {
+        let out = "CUDA0 2423 1768 507 \nHost 33483 0 27 \n0.00.1 I llama_fit_params: printing estimated memory";
+        assert_eq!(parse_estimate(out), Some(VramEstimate { model: 2423, context: 1768, compute: 507 }));
+        assert_eq!(parse_estimate("Host 33483 0 27"), None);
+        assert_eq!(parse_estimate("error: invalid argument"), None);
     }
 
     #[test]

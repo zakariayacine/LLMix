@@ -13,7 +13,7 @@ pub mod github;
 mod install;
 
 pub use github::{BuildChoice, Channel};
-pub use install::{EngineManager, EngineStatus, InstalledBuild};
+pub use install::{EngineManager, EngineStatus, InstalledBuild, VramEstimate};
 
 use serde::Serialize;
 

@@ -294,6 +294,8 @@ impl BenchManager {
         id: &str,
         r: &mut BenchResult,
     ) -> Result<(), String> {
+        // Stop first: the automatic settings are sized from the VRAM free now.
+        deps.server.stop_async().await;
         let launch = crate::commands::server::resolve_profile(&deps.settings, &deps.engine, Some(id)).await?.launch;
         r.profile_name = launch.profile.clone();
         r.model = crate::process::model_alias(&launch.model);
@@ -306,7 +308,6 @@ impl BenchManager {
             p.message = None;
         });
 
-        deps.server.stop_async().await;
         deps.server.start(launch)?;
 
         // Peak RAM/VRAM sampler, from the start of loading to the end of the runs.
