@@ -2,7 +2,7 @@
 import { reactive } from "vue";
 import { api, type Prefs, type UiMode } from "./api";
 
-export type Page = "home" | "models" | "keys" | "profiles" | "bench" | "server" | "settings";
+export type Page = "home" | "chat" | "models" | "keys" | "profiles" | "bench" | "server" | "settings";
 
 export const ui = reactive({
   page: "home" as Page,

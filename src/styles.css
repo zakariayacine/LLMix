@@ -73,6 +73,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 
 .content { overflow-y: auto; padding: 22px 28px 40px; }
 .page { max-width: 980px; display: flex; flex-direction: column; gap: 16px; }
+/* Chat: the conversation scrolls, not the page. */
+.content-fill { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 18px; }
+.content-fill .page { flex: 1; min-height: 0; width: 100%; }
 /* Panels were written for a single long page: the page layout now owns the spacing. */
 .page > section, .page > form, .page > div.card { margin-top: 0 !important; margin-bottom: 0 !important; }
 

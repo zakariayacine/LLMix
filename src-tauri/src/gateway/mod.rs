@@ -1,5 +1,6 @@
 //! API gateway: the only network entry point. llama-server stays on 127.0.0.1.
 
+pub mod chat;
 mod proxy;
 mod queue;
 
@@ -182,6 +183,22 @@ impl Gateway {
             }
         }
         self.status()
+    }
+
+    /// Chat request from the LLMix window itself: no key and no network listener needed,
+    /// but the same queue and usage log as the API.
+    pub async fn local_chat(&self, body: &[u8]) -> axum::response::Response {
+        let st = {
+            let s = self.state.lock().unwrap();
+            AppState {
+                upstream: Arc::clone(&self.upstream),
+                queue: Arc::clone(&s.queue),
+                http: self.http.clone(),
+                keys: Arc::clone(&self.keys),
+                local_no_auth: false,
+            }
+        };
+        proxy::serve(&st, None, "LLMix (chat)".into(), "/v1/chat/completions", body).await
     }
 
     pub async fn stop(&self) {

@@ -2,6 +2,7 @@
 import { computed, onMounted } from "vue";
 import AdminPanel from "./components/AdminPanel.vue";
 import BenchPanel from "./components/BenchPanel.vue";
+import ChatView from "./components/ChatView.vue";
 import EnginePanel from "./components/EnginePanel.vue";
 import GatewayPanel from "./components/GatewayPanel.vue";
 import HardwarePanel from "./components/HardwarePanel.vue";
@@ -18,6 +19,7 @@ import { go, loadUi, setMode, ui, type Page } from "./lib/ui";
 
 const NAV: { page: Page; label: string; expert?: boolean }[] = [
   { page: "home", label: "Accueil" },
+  { page: "chat", label: "Chat" },
   { page: "models", label: "Modèles" },
   { page: "keys", label: "Clés API" },
   { page: "profiles", label: "Profils", expert: true },
@@ -28,6 +30,7 @@ const NAV: { page: Page; label: string; expert?: boolean }[] = [
 const nav = computed(() => NAV.filter((n) => !n.expert || ui.mode === "expert"));
 const TITLES: Record<Page, string> = {
   home: "Accueil",
+  chat: "Chat",
   models: "Modèles",
   keys: "Clés API et usage",
   profiles: "Profils de lancement",
@@ -93,10 +96,11 @@ onMounted(async () => {
       </div>
     </aside>
 
-    <main class="content">
+    <main class="content" :class="{ 'content-fill': ui.page === 'chat' }">
       <h1>{{ TITLES[ui.page] }}</h1>
       <div class="page">
         <HomeView v-if="ui.page === 'home'" />
+        <ChatView v-else-if="ui.page === 'chat'" />
         <template v-else-if="ui.page === 'models'">
           <ModelsPanel />
           <CatalogPanel />

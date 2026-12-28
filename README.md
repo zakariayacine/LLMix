@@ -13,6 +13,7 @@ build CUDA) et l'expose en **API compatible OpenAI**, protégée par des clés �
   modèle. **Mode expert** : profils (8 Go, 4 Go, perso) dont chaque paramètre est modifiable, benchmark, logs.
 - **Démarrage rapide** : *toujours prêt*, *à la demande* (la première requête démarre le modèle) ou manuel ;
   préchargement du modèle dans le cache mémoire de Windows.
+- **Chat** : une page pour discuter avec le modèle et le tester sur place, sans clé API.
 - **Serveur** : démarrer / arrêter / redémarrer, logs en direct, tokens/s, RAM et VRAM utilisées.
 - **Passerelle** : `/v1/chat/completions`, `/v1/completions`, `/v1/models`, streaming SSE ; une requête modèle
   à la fois, file d'attente bornée ; `llama-server` n'écoute que sur `127.0.0.1`.

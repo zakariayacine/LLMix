@@ -246,18 +246,23 @@ async fn completions(
     uri: Uri,
     body: Bytes,
 ) -> Response {
+    match authorize(&st, &addr, &headers) {
+        Ok(key) => serve(&st, key, addr.ip().to_canonical().to_string(), uri.path(), &body).await,
+        Err(r) => r,
+    }
+}
+
+/// Run one model request for an already authorized caller: limits, wait for the model,
+/// queue, forward to llama-server, usage log.
+pub async fn serve(st: &AppState, key: Option<AuthKey>, client: String, path: &str, body: &[u8]) -> Response {
     let start = Instant::now();
-    let key = match authorize(&st, &addr, &headers) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
     let mut t = Tracker {
         keys: Arc::clone(&st.keys),
         rec: UsageRecord {
             ts: now_ms(),
             key_id: key.as_ref().map(|k| k.id),
-            endpoint: uri.path().to_string(),
-            client: addr.ip().to_canonical().to_string(),
+            endpoint: path.to_string(),
+            client,
             ..Default::default()
         },
         start,
@@ -294,7 +299,7 @@ async fn completions(
         }
     }
 
-    let Ok(mut req) = serde_json::from_slice::<Value>(&body) else {
+    let Ok(mut req) = serde_json::from_slice::<Value>(body) else {
         fail!(error(StatusCode::BAD_REQUEST, "invalid_request_error", "Request body must be valid JSON."));
     };
     if !req.is_object() {
@@ -302,7 +307,7 @@ async fn completions(
     }
     t.rec.stream = req["stream"] == Value::Bool(true);
     st.upstream.touch();
-    if let Some(r) = wait_ready(&st).await {
+    if let Some(r) = wait_ready(st).await {
         fail!(r);
     }
 
@@ -325,7 +330,7 @@ async fn completions(
     // Single local model: whatever name the client asked for, answer with ours.
     req["model"] = Value::String(model);
 
-    let url = format!("http://127.0.0.1:{port}{}", uri.path());
+    let url = format!("http://127.0.0.1:{port}{path}");
     let upstream = match st.http.post(url).json(&req).send().await {
         Ok(r) => r,
         Err(e) => fail!(error(StatusCode::BAD_GATEWAY, "server_error", format!("llama-server unreachable: {e}"))),
@@ -515,6 +520,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m["data"][0]["id"], "local");
+    }
+
+    #[tokio::test]
+    async fn window_chat_needs_no_key_and_is_logged() {
+        let port = fake_llama().await;
+        let st = AppState {
+            upstream: Arc::new(Fake(Mutex::new(Upstream::Ready { port, model: "m".into() }), Mutex::new(None))),
+            queue: ModelQueue::new(8),
+            http: reqwest::Client::new(),
+            keys: Arc::new(KeyStore::in_memory()),
+            local_no_auth: false,
+        };
+        let body = json!({ "stream": true, "messages": [] }).to_string();
+        let r = serve(&st, None, "LLMix (chat)".into(), "/v1/chat/completions", body.as_bytes()).await;
+        assert_eq!(st.queue.active(), 1, "takes the single model slot");
+        let mut text = String::new();
+        crate::gateway::chat::relay(r, |v| {
+            text.push_str(v["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(text, "t0t1t2");
+        assert_eq!(st.queue.active(), 0);
+        let rows = wait_usage(&st.keys, 1).await;
+        assert_eq!((rows[0].record.key_id, rows[0].record.client.as_str()), (None, "LLMix (chat)"));
     }
 
     #[tokio::test]

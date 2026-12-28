@@ -76,6 +76,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { g.apply(cfg).await });
             app.manage(gateway);
 
+            app.manage(commands::chat::ChatState::default());
             app.manage(crate::bench::BenchManager::new());
             app.manage(crate::hub::download::Downloads::new());
             desktop::setup_tray(app.handle())?;
@@ -129,6 +130,8 @@ pub fn run() {
             commands::gateway::gateway_apply,
             commands::gateway::admin_info,
             commands::gateway::admin_set_password,
+            commands::chat::chat_send,
+            commands::chat::chat_stop,
             commands::keys::keys_list,
             commands::keys::key_create,
             commands::keys::key_update,
@@ -157,6 +160,10 @@ pub fn run() {
             if handle.state::<Arc<SettingsStore>>().get().app.close_to_tray {
                 api.prevent_exit();
             }
+        }
+        // Nobody reads the answer any more: free the model for the API.
+        RunEvent::WindowEvent { event: tauri::WindowEvent::Destroyed, .. } => {
+            handle.state::<commands::chat::ChatState>().stop();
         }
         RunEvent::Exit => {
             // Stop llama-server cleanly; the job object also kills it if we crash.

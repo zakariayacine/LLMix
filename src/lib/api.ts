@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel as IpcChannel, invoke } from "@tauri-apps/api/core";
 
 export interface GpuInfo {
   index: number;
@@ -346,7 +346,31 @@ export interface BenchProgress {
   message: string | null;
 }
 
+export interface ChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+export interface ChatRequest {
+  messages: ChatMessage[];
+  temperature?: number;
+  max_tokens?: number;
+  chat_template_kwargs?: Record<string, unknown>;
+}
+/** One streamed `chat.completion.chunk`, with the final llama.cpp timings. */
+export interface ChatChunk {
+  choices?: { delta?: { content?: string | null; reasoning_content?: string | null }; finish_reason?: string | null }[];
+  timings?: { prompt_n?: number; cache_n?: number; predicted_n?: number; prompt_per_second?: number; predicted_per_second?: number };
+  error?: { message?: string };
+}
+
 export const api = {
+  /** Resolves at the end of the answer: true = complete, false = stopped. */
+  chatSend: (request: ChatRequest, onChunk: (c: ChatChunk) => void) => {
+    const onEvent = new IpcChannel<ChatChunk>();
+    onEvent.onmessage = onChunk;
+    return invoke<boolean>("chat_send", { request, onEvent });
+  },
+  chatStop: () => invoke<void>("chat_stop"),
   hubSearch: (query: string) => invoke<RepoSummary[]>("hub_search", { query }),
   hubRepo: (repo: string) => invoke<RepoView>("hub_repo", { repo }),
   hubDownload: (repo: string, quant: string) => invoke<DlStatus>("hub_download", { repo, quant }),
