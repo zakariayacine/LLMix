@@ -3,6 +3,7 @@
 pub mod chat;
 mod proxy;
 mod queue;
+mod trim;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
@@ -30,11 +31,13 @@ pub struct GatewayConfig {
     pub local_no_auth: bool,
     /// Web admin (/admin) reachable from other machines too.
     pub admin_remote: bool,
+    /// Request larger than the context: shorten old tool results instead of failing.
+    pub trim_overflow: bool,
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        Self { port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false }
+        Self { port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false, trim_overflow: false }
     }
 }
 
@@ -63,6 +66,8 @@ pub struct GatewayStatus {
     pub rejected: u64,
     /// Usable API keys (not revoked nor expired).
     pub active_keys: u64,
+    /// Latest request: tokens used and context size.
+    pub last_context: Option<(u64, u32)>,
 }
 
 struct Inner {
@@ -124,6 +129,7 @@ impl Gateway {
             served: queue.served.load(Ordering::Relaxed),
             rejected: queue.rejected.load(Ordering::Relaxed),
             active_keys: self.keys.count_active(),
+            last_context: self.keys.last_context(),
         }
     }
 
@@ -145,6 +151,7 @@ impl Gateway {
                     http: self.http.clone(),
                     keys: Arc::clone(&self.keys),
                     local_no_auth: cfg.local_no_auth,
+                    trim_overflow: cfg.trim_overflow,
                 }))
                 .merge(crate::admin::router(Arc::new(AdminState {
                     auth: Arc::clone(&self.auth),
@@ -196,6 +203,7 @@ impl Gateway {
                 http: self.http.clone(),
                 keys: Arc::clone(&self.keys),
                 local_no_auth: false,
+                trim_overflow: s.cfg.trim_overflow,
             }
         };
         proxy::serve(&st, None, "LLMix (chat)".into(), "/v1/chat/completions", body).await
@@ -258,7 +266,7 @@ mod tests {
     #[test]
     fn config_defaults_and_checks() {
         let c: GatewayConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(c, GatewayConfig { port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false });
+        assert_eq!(c, GatewayConfig { port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false, trim_overflow: false });
         assert!(GatewayConfig { port: 0, ..c.clone() }.check().is_err());
         assert!(c.check().is_ok());
     }

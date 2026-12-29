@@ -95,11 +95,15 @@ pub async fn resolve_profile(
         // Settings unknown to this llama-server build are dropped, not fatal.
         let unknown = engine.validate_args(&auto.to_args(&model, threads)).await.map_err(|e| e.to_string())?;
         calibrate::strip_unknown(&mut auto, &unknown);
+        let path = model.clone();
+        let auto_ctx_max =
+            blocking(move || Ok(crate::models::hint_for_path(std::path::Path::new(&path)).context_length)).await?;
         let build = |p: &Params| Launch {
             exe: exe.clone(),
             args: p.to_args(&model, threads),
             profile: AUTO_NAME.into(),
             model: model.clone(),
+            auto_ctx_max,
         };
         let fallbacks = calibrate::fallbacks(&auto).iter().map(|(p, why)| (build(p), *why)).collect();
         return Ok(Resolved { launch: build(&auto), fallbacks });
@@ -121,7 +125,7 @@ pub async fn resolve_profile(
     if !unknown.is_empty() {
         return Err(format!("Options inconnues de ce llama-server : {}", unknown.join(", ")));
     }
-    Ok(Resolved { launch: Launch { exe, args, profile: profile.name, model }, fallbacks: Vec::new() })
+    Ok(Resolved { launch: Launch { exe, args, profile: profile.name, model, auto_ctx_max: None }, fallbacks: Vec::new() })
 }
 
 /// Start, and if the model fails to load, retry with each fallback in turn.

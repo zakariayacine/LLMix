@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, gb, type AutoView, type EngineStatus, type PreloadStatus, type Settings } from "../lib/api";
 import { fmtDuration, refreshGateway, server, serverLive, serverState, STATE_LABEL, tps } from "../lib/server";
+import { CTX_WARN, ctxShare, fmtInt, pct } from "../lib/keys-api";
 import { go, ui } from "../lib/ui";
 import SetupChecklist from "./SetupChecklist.vue";
 
@@ -49,6 +50,15 @@ const uptime = computed(() => {
   void server.now;
   return st.value?.uptime_s != null ? fmtDuration(st.value.uptime_s) : null;
 });
+/** How full the context was at the latest request (same context size as now only). */
+const context = computed(() => {
+  const size = st.value?.ctx;
+  if (!size) return null;
+  const last = server.gateway?.last_context;
+  return { size, used: last && last[1] === size ? last[0] : null };
+});
+const contextShare = computed(() => ctxShare(context.value?.used ?? null, context.value?.size ?? null));
+const contextHigh = computed(() => (contextShare.value ?? 0) >= CTX_WARN);
 const apiUrl = computed(() => server.gateway?.urls[0] ?? null);
 const vram = computed(() => {
   const s = server.stats;
@@ -136,6 +146,7 @@ watch(() => ui.mode, loadAuto);
       </ul>
       <pre class="code">{{ auto.command_line }}</pre>
     </details>
+    <p v-if="serverState === 'running' && st?.warning" class="warn full">{{ st.warning }}</p>
     <p v-if="error" class="error pre full">{{ error }}</p>
     <p v-else-if="serverState === 'crashed' && st?.error" class="error full">{{ st.error }}</p>
   </section>
@@ -179,6 +190,25 @@ watch(() => ui.mode, loadAuto);
         GPU {{ gb(server.stats.vram_used_mb) }} / {{ gb(server.stats.vram_total_mb) }}
       </div>
     </div>
+    <div class="tile wide">
+      <div class="k">Contexte occupé par la dernière requête</div>
+      <template v-if="context">
+        <div class="bar" role="meter" aria-label="Contexte occupé" aria-valuemin="0" aria-valuemax="100"
+          :aria-valuenow="Math.round((contextShare ?? 0) * 100)">
+          <div class="fill" :class="{ high: contextHigh }" :style="{ width: `${(contextShare ?? 0) * 100}%` }" />
+        </div>
+        <div class="s">
+          <template v-if="context.used != null">
+            {{ pct(contextShare) }} · {{ fmtInt(context.used) }} sur {{ fmtInt(context.size) }} tokens
+          </template>
+          <template v-else>Aucune requête pour l'instant · {{ fmtInt(context.size) }} tokens disponibles</template>
+        </div>
+        <p v-if="contextHigh" class="warn small ctx-warn">
+          Presque plein : résumez la conversation ou commencez-en une nouvelle dans votre logiciel.
+        </p>
+      </template>
+      <div v-else class="v">—</div>
+    </div>
   </section>
   <p v-if="ui.mode === 'expert'" class="muted small links">
     <button class="link" @click="go('server')">Logs et ligne de commande</button> ·
@@ -217,6 +247,12 @@ summary { cursor: pointer; color: var(--muted); font-size: 0.88rem; }
 .tile .v { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
 .tile .k { font-size: 0.8rem; color: var(--muted); }
 .tile .s { font-size: 0.75rem; color: var(--muted); margin-top: 2px; }
+.wide { grid-column: 1 / -1; }
+.bar { height: 8px; margin: 8px 0 6px; border-radius: 4px; background: var(--code); overflow: hidden; }
+.fill { height: 100%; border-radius: 4px; background: var(--accent); }
+.fill.high { background: var(--warn); }
+.warn { color: var(--warn); }
+.ctx-warn { margin: 6px 0 0; }
 .primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .link { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; }
 .links { margin: 0; }

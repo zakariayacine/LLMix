@@ -41,6 +41,7 @@ async function pollStats() {
   if (document.visibilityState !== "visible" || !serverLive.value) return;
   try {
     server.stats = await api.serverStats();
+    await refreshGateway();
   } catch {
     /* transient */
   }

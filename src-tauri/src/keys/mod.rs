@@ -112,6 +112,10 @@ pub struct UsageRecord {
     /// Total time from arrival to end of response.
     pub duration_ms: u64,
     pub client: String,
+    /// Context size of the model at that time.
+    pub ctx: Option<u32>,
+    /// Old tool results shortened to fit the context.
+    pub trimmed: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -188,6 +192,9 @@ CREATE TABLE bench (
     vram_peak_mb INTEGER,
     error TEXT
 );
+"#, r#"
+ALTER TABLE usage ADD COLUMN ctx INTEGER;
+ALTER TABLE usage ADD COLUMN trimmed INTEGER NOT NULL DEFAULT 0;
 "#];
 
 impl KeyStore {
@@ -465,8 +472,8 @@ impl KeyStore {
     pub fn log(&self, r: &UsageRecord) {
         let _ = self.db.lock().unwrap().execute(
             "INSERT INTO usage (ts, key_id, endpoint, status, stream, prompt_tokens, completion_tokens,
-                                wait_ms, duration_ms, client)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                wait_ms, duration_ms, client, ctx, trimmed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 r.ts,
                 r.key_id,
@@ -477,9 +484,27 @@ impl KeyStore {
                 r.completion_tokens.map(|t| t as i64),
                 r.wait_ms as i64,
                 r.duration_ms as i64,
-                r.client
+                r.client,
+                r.ctx,
+                r.trimmed as i64
             ],
         );
+    }
+
+    /// `(tokens used, context size)` of the latest request with known figures.
+    pub fn last_context(&self) -> Option<(u64, u32)> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT prompt_tokens + COALESCE(completion_tokens, 0), ctx FROM usage
+                 WHERE ctx IS NOT NULL AND prompt_tokens IS NOT NULL ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()
     }
 
     pub fn usage(&self, q: &UsageQuery) -> Result<Vec<UsageRow>, String> {
@@ -488,7 +513,7 @@ impl KeyStore {
         let mut st = db
             .prepare(
                 "SELECT u.id, k.name, k.prefix, u.ts, u.key_id, u.endpoint, u.status, u.stream, u.prompt_tokens,
-                        u.completion_tokens, u.wait_ms, u.duration_ms, u.client
+                        u.completion_tokens, u.wait_ms, u.duration_ms, u.client, u.ctx, u.trimmed
                  FROM usage u LEFT JOIN keys k ON k.id = u.key_id
                  WHERE (?1 IS NULL OR u.key_id = ?1) AND (?2 IS NULL OR u.id < ?2)
                  ORDER BY u.id DESC LIMIT ?3",
@@ -511,6 +536,8 @@ impl KeyStore {
                         wait_ms: r.get::<_, i64>(10)? as u64,
                         duration_ms: r.get::<_, i64>(11)? as u64,
                         client: r.get(12)?,
+                        ctx: r.get(13)?,
+                        trimmed: r.get::<_, i64>(14)? as u64,
                     },
                 })
             })

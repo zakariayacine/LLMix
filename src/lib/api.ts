@@ -203,6 +203,9 @@ export interface ServerStatus {
   error: string | null;
   speed: Speed;
   command_line: string | null;
+  /** Context size (tokens) of the running model. */
+  ctx: number | null;
+  warning: string | null;
 }
 
 export interface ServerStats {
@@ -224,6 +227,8 @@ export interface GatewayConfig {
   max_queue: number;
   local_no_auth: boolean;
   admin_remote: boolean;
+  /** Shorten old tool results when a request exceeds the context. */
+  trim_overflow: boolean;
 }
 
 export interface GatewayStatus {
@@ -236,6 +241,8 @@ export interface GatewayStatus {
   served: number;
   rejected: number;
   active_keys: number;
+  /** Latest request: [tokens used, context size]. */
+  last_context: [number, number] | null;
 }
 
 export type UiMode = "normal" | "expert";

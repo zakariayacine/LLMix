@@ -103,7 +103,17 @@ Adresse par défaut : `http://127.0.0.1:8080/v1` (port et écoute réseau local 
 *Passerelle*). Chaque requête porte l'en-tête `Authorization: Bearer llx-…`.
 
 Le champ `model` peut contenir n'importe quel nom : la passerelle répond avec le modèle chargé
-(son nom exact est donné par `/v1/models`).
+(son nom exact est donné par `/v1/models`, avec la taille du contexte dans `context_length`).
+
+### Contexte du modèle
+
+L'*Accueil* montre la part du contexte occupée par la dernière requête, et le journal d'usage celle de chaque
+requête. L'API ne garde rien en mémoire : c'est au logiciel client de résumer ou couper ses conversations.
+
+Filet de sécurité, désactivé par défaut (*Passerelle → Raccourcir les requêtes trop longues*) : quand
+une requête dépasse le contexte, LLMix raccourcit les plus anciens résultats d'outils et réessaie, au lieu de
+renvoyer une erreur. Les instructions, les messages de l'utilisateur et du modèle et les 6 derniers messages ne sont
+jamais modifiés. La réponse porte alors l'en-tête `x-llmix-trimmed`.
 
 ### curl
 

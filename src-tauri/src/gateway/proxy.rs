@@ -14,6 +14,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use super::queue::ModelQueue;
+use super::trim;
 use crate::keys::{now_ms, AuthError, AuthKey, KeyStore, LimitError, UsageRecord};
 use crate::process::Upstream;
 
@@ -23,6 +24,8 @@ const LOAD_WAIT: Duration = Duration::from_secs(600);
 const MAX_BODY: usize = 32 * 1024 * 1024;
 /// Non-streamed responses are kept up to this size to read their token usage.
 const MAX_JSON_SCAN: usize = 8 * 1024 * 1024;
+/// Attempts at shortening a request that exceeds the context (sizes are estimates).
+const MAX_TRIMS: u32 = 4;
 
 pub trait UpstreamSource: Send + Sync + 'static {
     fn upstream(&self) -> Upstream;
@@ -48,6 +51,8 @@ pub struct AppState {
     pub keys: Arc<KeyStore>,
     /// Accept requests from this machine without a key.
     pub local_no_auth: bool,
+    /// Shorten old tool results when a request exceeds the context.
+    pub trim_overflow: bool,
 }
 
 /// OpenAI-style error body.
@@ -124,7 +129,12 @@ async fn models(
     }
     let created = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let data: Vec<Value> = match st.upstream.upstream() {
-        Upstream::Ready { model, .. } | Upstream::Loading { model } => {
+        Upstream::Ready { model, ctx, .. } => {
+            // `context_length`: lets clients size their conversations by themselves.
+            vec![json!({ "id": model, "object": "model", "created": created, "owned_by": "llmix",
+                         "context_length": ctx })]
+        }
+        Upstream::Loading { model } => {
             vec![json!({ "id": model, "object": "model", "created": created, "owned_by": "llmix" })]
         }
         Upstream::Down => vec![],
@@ -325,16 +335,38 @@ pub async fn serve(st: &AppState, key: Option<AuthKey>, client: String, path: &s
     if let Some(r) = unavailable(&up) {
         fail!(r);
     }
-    let Upstream::Ready { port, model } = up else { unreachable!() };
+    let Upstream::Ready { port, model, ctx } = up else { unreachable!() };
 
     // Single local model: whatever name the client asked for, answer with ours.
     req["model"] = Value::String(model);
 
     let url = format!("http://127.0.0.1:{port}{path}");
-    let upstream = match st.http.post(url).json(&req).send().await {
-        Ok(r) => r,
-        Err(e) => fail!(error(StatusCode::BAD_GATEWAY, "server_error", format!("llama-server unreachable: {e}"))),
+    t.rec.ctx = ctx;
+    let mut tries = 0;
+    let upstream = loop {
+        let r = match st.http.post(&url).json(&req).send().await {
+            Ok(r) => r,
+            Err(e) => fail!(error(StatusCode::BAD_GATEWAY, "server_error", format!("llama-server unreachable: {e}"))),
+        };
+        if !st.trim_overflow || r.status() != reqwest::StatusCode::BAD_REQUEST {
+            break r;
+        }
+        // Refused: when the context is exceeded, shorten old tool results and try again.
+        let body = r.bytes().await.unwrap_or_default();
+        let over = serde_json::from_slice::<Value>(&body).ok().as_ref().and_then(trim::overflow);
+        let cut = match over {
+            Some((prompt, ctx)) if tries < MAX_TRIMS => trim::trim(&mut req, prompt, ctx),
+            _ => 0,
+        };
+        if cut == 0 {
+            let mut resp = (StatusCode::BAD_REQUEST, body).into_response();
+            resp.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            fail!(resp);
+        }
+        t.rec.trimmed += cut;
+        tries += 1;
     };
+    let trimmed = t.rec.trimmed;
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     t.rec.status = status.as_u16();
@@ -361,6 +393,9 @@ pub async fn serve(st: &AppState, key: Option<AuthKey>, client: String, path: &s
     let h = resp.headers_mut();
     if let Some(ct) = content_type.and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok()) {
         h.insert(header::CONTENT_TYPE, ct);
+    }
+    if trimmed > 0 {
+        h.insert("x-llmix-trimmed", HeaderValue::from(trimmed));
     }
     if is_sse {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -396,6 +431,13 @@ mod tests {
     /// final chunk with llama.cpp timings, like the real chat endpoint.
     async fn fake_llama() -> u16 {
         async fn chat(Json(v): Json<Value>) -> Response {
+            // Context of 10 000 "tokens" of 4 characters, like the real refusal.
+            let tokens = v.to_string().chars().count() / 4;
+            if tokens > 10_000 {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": { "code": 400,
+                    "message": "request exceeds the available context size", "type": "exceed_context_size_error",
+                    "n_prompt_tokens": tokens, "n_ctx": 10_000 } }))).into_response();
+            }
             if v["stream"] == json!(true) {
                 let model = v["model"].as_str().unwrap().to_string();
                 let s = futures_util::stream::iter(0..4).then(move |i| {
@@ -449,6 +491,7 @@ mod tests {
             http: reqwest::Client::new(),
             keys: Arc::clone(&keys),
             local_no_auth,
+            trim_overflow: false,
         });
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
@@ -476,7 +519,7 @@ mod tests {
     #[tokio::test]
     async fn proxies_rewrites_model_streams_and_logs_usage() {
         let port = fake_llama().await;
-        let g = gateway(Upstream::Ready { port, model: "local".into() }, 8, key("k"), false).await;
+        let g = gateway(Upstream::Ready { port, model: "local".into(), ctx: Some(1000) }, 8, key("k"), false).await;
 
         let r: Value = g
             .post("/v1/chat/completions", json!({ "model": "gpt-4o", "messages": [] }))
@@ -520,17 +563,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m["data"][0]["id"], "local");
+        assert_eq!(m["data"][0]["context_length"], 1000);
     }
 
     #[tokio::test]
     async fn window_chat_needs_no_key_and_is_logged() {
         let port = fake_llama().await;
         let st = AppState {
-            upstream: Arc::new(Fake(Mutex::new(Upstream::Ready { port, model: "m".into() }), Mutex::new(None))),
+            upstream: Arc::new(Fake(Mutex::new(Upstream::Ready { port, model: "m".into(), ctx: Some(1000) }), Mutex::new(None))),
             queue: ModelQueue::new(8),
             http: reqwest::Client::new(),
             keys: Arc::new(KeyStore::in_memory()),
             local_no_auth: false,
+            trim_overflow: false,
         };
         let body = json!({ "stream": true, "messages": [] }).to_string();
         let r = serve(&st, None, "LLMix (chat)".into(), "/v1/chat/completions", body.as_bytes()).await;
@@ -549,9 +594,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_request_is_trimmed_only_when_enabled() {
+        let port = fake_llama().await;
+        let mut messages = vec![json!({"role": "system", "content": "rules"})];
+        for i in 0..10 {
+            messages.push(json!({"role": "assistant", "tool_calls": [{"id": i}]}));
+            messages.push(json!({"role": "tool", "tool_call_id": i, "content": "x".repeat(6000)}));
+        }
+        let body = json!({ "messages": messages }).to_string();
+        let too_big = json!({ "messages": [{"role": "user", "content": "x".repeat(60_000)}] }).to_string();
+        for (on, body, status) in [(false, &body, 400), (true, &body, 200), (true, &too_big, 400)] {
+            let st = AppState {
+                upstream: Arc::new(Fake(
+                    Mutex::new(Upstream::Ready { port, model: "m".into(), ctx: Some(10_000) }),
+                    Mutex::new(None),
+                )),
+                queue: ModelQueue::new(8),
+                http: reqwest::Client::new(),
+                keys: Arc::new(KeyStore::in_memory()),
+                local_no_auth: false,
+                trim_overflow: on,
+            };
+            let r = serve(&st, None, "t".into(), "/v1/chat/completions", body.as_bytes()).await;
+            assert_eq!(r.status(), status);
+            assert_eq!(r.headers().contains_key("x-llmix-trimmed"), status == 200);
+            let text = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            if status == 400 {
+                let v: Value = serde_json::from_slice(&text).unwrap();
+                assert_eq!(v["error"]["type"], "exceed_context_size_error", "original error passed on");
+            }
+            let row = wait_usage(&st.keys, 1).await.remove(0).record;
+            assert_eq!((row.status, row.trimmed > 0, row.ctx), (status, status == 200, Some(10_000)));
+            assert_eq!(st.keys.last_context(), (status == 200).then_some((33, 10_000)));
+            assert_eq!(st.queue.active(), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn cut_stream_counts_received_chunks() {
         let port = fake_llama().await;
-        let g = gateway(Upstream::Ready { port, model: "m".into() }, 8, key("k"), false).await;
+        let g = gateway(Upstream::Ready { port, model: "m".into(), ctx: Some(1000) }, 8, key("k"), false).await;
         let r = g.post("/v1/chat/completions", json!({ "stream": true })).send().await.unwrap();
         let mut s = r.bytes_stream();
         s.next().await.unwrap().unwrap();
@@ -595,7 +677,7 @@ mod tests {
     #[tokio::test]
     async fn per_key_rate_limit() {
         let port = fake_llama().await;
-        let g = gateway(Upstream::Ready { port, model: "m".into() }, 8, KeyParams { rpm: Some(2), ..key("k") }, false)
+        let g = gateway(Upstream::Ready { port, model: "m".into(), ctx: Some(1000) }, 8, KeyParams { rpm: Some(2), ..key("k") }, false)
             .await;
         for _ in 0..2 {
             assert_eq!(g.post("/v1/chat/completions", json!({})).send().await.unwrap().status(), 200);
@@ -612,7 +694,7 @@ mod tests {
     #[tokio::test]
     async fn queue_serializes_and_rejects_overflow() {
         let port = fake_llama().await;
-        let g = gateway(Upstream::Ready { port, model: "m".into() }, 1, key("k"), false).await;
+        let g = gateway(Upstream::Ready { port, model: "m".into(), ctx: Some(1000) }, 1, key("k"), false).await;
         let send = |g: &Gw| {
             let req = g.post("/v1/chat/completions", json!({"messages": []}));
             tokio::spawn(async move {
@@ -646,7 +728,7 @@ mod tests {
         let fake = Arc::clone(&g.fake);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            *fake.0.lock().unwrap() = Upstream::Ready { port, model: "m".into() };
+            *fake.0.lock().unwrap() = Upstream::Ready { port, model: "m".into(), ctx: Some(1000) };
         });
         let t0 = Instant::now();
         let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
@@ -662,7 +744,7 @@ mod tests {
         let fake = Arc::clone(&g.fake);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            *fake.0.lock().unwrap() = Upstream::Ready { port, model: "m".into() };
+            *fake.0.lock().unwrap() = Upstream::Ready { port, model: "m".into(), ctx: Some(1000) };
         });
         let r = g.post("/v1/chat/completions", json!({})).send().await.unwrap();
         assert_eq!(r.status(), 200, "the request waited for the start it triggered");

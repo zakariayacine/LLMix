@@ -3,7 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, type GatewayConfig, type GatewayStatus } from "../lib/api";
 
 const status = ref<GatewayStatus | null>(null);
-const form = ref<GatewayConfig>({ port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false });
+const form = ref<GatewayConfig>({ port: 8080, lan: false, max_queue: 8, local_no_auth: false, admin_remote: false, trim_overflow: false });
 const busy = ref(false);
 const error = ref("");
 const copied = ref("");
@@ -98,6 +98,10 @@ onUnmounted(() => clearInterval(timer));
         <input v-model="form.local_no_auth" type="checkbox" />
         <span>Sans clé depuis cette machine</span>
       </label>
+      <label class="field check">
+        <input v-model="form.trim_overflow" type="checkbox" />
+        <span>Raccourcir les requêtes trop longues</span>
+      </label>
       <label v-if="form.lan" class="field check" title="Par défaut, /admin n'est ouvert qu'à cette machine.">
         <input v-model="form.admin_remote" type="checkbox" />
         <span>Administration web depuis le réseau</span>
@@ -110,6 +114,11 @@ onUnmounted(() => clearInterval(timer));
     <p v-if="form.lan" class="warn small">
       Windows peut demander d'autoriser LLMix dans le pare-feu. Toute machine du réseau pourra appeler l'API avec une
       clé valide.
+    </p>
+    <p v-if="form.trim_overflow" class="warn small">
+      Si une requête dépasse le contexte du modèle, LLMix raccourcit les plus anciens résultats d'outils au lieu de
+      renvoyer une erreur : le modèle ne les voit plus en entier. Les instructions, vos messages et les 6 derniers
+      messages restent intacts. Le journal d'usage signale chaque requête raccourcie.
     </p>
     <p v-if="form.local_no_auth" class="warn small">
       Les programmes de cette machine peuvent appeler l'API sans clé (requêtes journalisées « sans clé »).

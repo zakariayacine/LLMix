@@ -48,6 +48,10 @@ pub struct ServerStatus {
     pub error: Option<String>,
     pub speed: Speed,
     pub command_line: Option<String>,
+    /// Context size (tokens) reported by the running llama-server.
+    pub ctx: Option<u32>,
+    /// Working, but worse than it could be (shown on the home page).
+    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -68,10 +72,13 @@ pub struct Launch {
     pub args: Vec<String>,
     pub profile: String,
     pub model: String,
+    /// Automatic settings only: largest context the model supports, to notice when a
+    /// busy GPU forced a much smaller one.
+    pub auto_ctx_max: Option<u64>,
 }
 
 pub enum Event {
-    Status(ServerStatus),
+    Status(Box<ServerStatus>),
     Log(LogLine),
 }
 
@@ -89,6 +96,9 @@ struct Inner {
     kill: Option<oneshot::Sender<()>>,
     /// GPU VRAM used just before launch.
     vram_baseline_mb: Option<u64>,
+    ctx: Option<u32>,
+    warning: Option<String>,
+    auto_ctx_max: Option<u64>,
 }
 
 pub struct ServerManager {
@@ -106,7 +116,7 @@ fn now_ms() -> u64 {
 /// State of llama-server as seen by the API gateway.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Upstream {
-    Ready { port: u16, model: String },
+    Ready { port: u16, model: String, ctx: Option<u32> },
     Loading { model: String },
     Down,
 }
@@ -148,6 +158,32 @@ fn last_error_line(lines: &[LogLine]) -> Option<String> {
     let msg = [" E ", " W ", " I "].iter().find_map(|m| t.split_once(m).map(|(_, r)| r)).unwrap_or(t).trim();
     Some(msg.chars().take(300).collect())
 }
+
+/// Context size of the running llama-server.
+async fn read_ctx(http: &reqwest::Client, port: u16) -> Option<u32> {
+    let v: serde_json::Value =
+        http.get(format!("http://127.0.0.1:{port}/props")).send().await.ok()?.json().await.ok()?;
+    u32::try_from(v["default_generation_settings"]["n_ctx"].as_u64()?).ok()
+}
+
+/// Below this context size, long conversations and agents fail.
+const COMFORT_CTX: u64 = 32_768;
+/// VRAM in use before our start above which other programs are to blame.
+const BUSY_VRAM_MB: u64 = 1536;
+
+/// The automatic settings got a small context because the GPU was already busy.
+fn low_context_warning(ctx: Option<u32>, max: Option<u64>, vram_before_mb: Option<u64>) -> Option<String> {
+    let (ctx, busy) = (ctx? as u64, vram_before_mb?);
+    if ctx >= COMFORT_CTX.min(max?) || busy < BUSY_VRAM_MB {
+        return None;
+    }
+    Some(format!(
+        "Contexte réduit à {ctx} tokens : {:.1} Go de VRAM étaient déjà utilisés par d'autres programmes au \
+         démarrage. Fermez-les, puis arrêtez et redémarrez le modèle.",
+        busy as f64 / 1024.0
+    ))
+}
+
 fn main_gpu_used() -> Option<u64> {
     crate::hw::gpu_usage().iter().max_by_key(|g| g.vram_total_mb).map(|g| g.vram_used_mb)
 }
@@ -173,6 +209,9 @@ impl ServerManager {
                 command_line: None,
                 kill: None,
                 vram_baseline_mb: None,
+                ctx: None,
+                warning: None,
+                auto_ctx_max: None,
             }),
             logs: Mutex::new(LogBuffer::default()),
             speed: Mutex::new(Speed::default()),
@@ -194,6 +233,8 @@ impl ServerManager {
             error: i.error.clone(),
             speed: *self.speed.lock().unwrap(),
             command_line: i.command_line.clone(),
+            ctx: i.ctx,
+            warning: i.warning.clone(),
         }
     }
 
@@ -202,7 +243,7 @@ impl ServerManager {
         let i = self.inner.lock().unwrap();
         let model = || i.model.as_deref().map(model_alias).unwrap_or_default();
         match (i.state, i.port) {
-            (State::Running, Some(port)) => Upstream::Ready { port, model: model() },
+            (State::Running, Some(port)) => Upstream::Ready { port, model: model(), ctx: i.ctx },
             (State::Starting, _) => Upstream::Loading { model: model() },
             _ => Upstream::Down,
         }
@@ -213,7 +254,7 @@ impl ServerManager {
     }
 
     fn emit_status(&self) {
-        (self.emit)(Event::Status(self.status()));
+        (self.emit)(Event::Status(Box::new(self.status())));
     }
 
     /// A message from LLMix itself in the server log.
@@ -289,6 +330,9 @@ impl ServerManager {
             command_line: Some(command_line.clone()),
             kill: Some(kill_tx),
             vram_baseline_mb,
+            ctx: None,
+            warning: None,
+            auto_ctx_max: launch.auto_ctx_max,
         };
         drop(inner);
 
@@ -383,10 +427,13 @@ impl ServerManager {
                     && r.status().is_success()
                 {
                     let load = t0.elapsed().as_secs_f64();
+                    let ctx = read_ctx(&http, port).await;
                     me.set_state(generation, |i| {
                         if i.state == State::Starting {
                             i.state = State::Running;
                             i.load_s = Some(load);
+                            i.ctx = ctx;
+                            i.warning = low_context_warning(ctx, i.auto_ctx_max, i.vram_baseline_mb);
                         }
                     });
                     me.log(format!("[LLMix] modèle prêt en {load:.1} s"));
@@ -476,6 +523,16 @@ mod tests {
     }
 
     #[test]
+    fn small_context_is_flagged_only_when_the_gpu_was_busy() {
+        let w = low_context_warning(Some(4096), Some(1_048_576), Some(6649)).unwrap();
+        assert!(w.contains("4096") && w.contains("6.5 Go"), "{w}");
+        assert_eq!(low_context_warning(Some(131_072), Some(1_048_576), Some(6649)), None);
+        assert_eq!(low_context_warning(Some(4096), Some(1_048_576), Some(700)), None, "GPU simply too small");
+        assert_eq!(low_context_warning(Some(8192), Some(8192), Some(6649)), None, "model's own maximum");
+        assert_eq!(low_context_warning(Some(4096), None, Some(6649)), None, "chosen in a profile");
+    }
+
+    #[test]
     fn model_alias_strips_extension_and_split_suffix() {
         assert_eq!(model_alias(r"E:\m\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"), "Qwen4-35B-A3B-UD-Q4_K_M");
         assert_eq!(model_alias("/m/SmolLM2-135M-Instruct-Q4_K_M.gguf"), "SmolLM2-135M-Instruct-Q4_K_M");
@@ -505,7 +562,7 @@ mod tests {
             }
         });
         let args = crate::profiles::builtin("custom").unwrap().params.to_args(&model, 8);
-        m.start(Launch { exe: exe.into(), args, profile: "test".into(), model: model.clone() }).unwrap();
+        m.start(Launch { exe: exe.into(), args, profile: "test".into(), model: model.clone(), auto_ctx_max: None }).unwrap();
 
         let t0 = Instant::now();
         while m.status().state == State::Starting && t0.elapsed() < Duration::from_secs(120) {

@@ -41,7 +41,19 @@ export interface UsageRow {
   wait_ms: number;
   duration_ms: number;
   client: string;
+  ctx: number | null;
+  /** Old tool results shortened to fit the context. */
+  trimmed: number;
 }
+
+/** Share of the context used from which the user is warned. */
+export const CTX_WARN = 0.9;
+
+/** Share of the context used by a request (prompt + answer), 0 to 1. */
+export function ctxShare(used: number | null, ctx: number | null): number | null {
+  return used != null && ctx ? Math.min(1, used / ctx) : null;
+}
+export const pct = (v: number | null) => (v == null ? "—" : `${Math.round(v * 100)} %`);
 
 export interface UsageQuery {
   key_id?: number | null;

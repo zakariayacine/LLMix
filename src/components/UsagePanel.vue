@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { fmtInt, type KeyInfo, type KeysApi, type UsageRow } from "../lib/keys-api";
+import { CTX_WARN, ctxShare, fmtInt, pct, type KeyInfo, type KeysApi, type UsageRow } from "../lib/keys-api";
 
 const props = defineProps<{ api: KeysApi }>();
 const emit = defineEmits<{ refreshed: [] }>();
@@ -21,6 +21,8 @@ const totals = computed(() =>
   ),
 );
 const secs = (ms: number) => (ms >= 10000 ? `${(ms / 1000).toFixed(0)} s` : `${(ms / 1000).toFixed(2)} s`);
+const share = (r: UsageRow) =>
+  ctxShare(r.prompt_tokens == null ? null : r.prompt_tokens + (r.completion_tokens ?? 0), r.ctx);
 const keyLabel = (r: UsageRow) => r.key_name ?? "sans clé ou supprimée";
 
 async function load(reset = true) {
@@ -68,6 +70,7 @@ defineExpose({ load });
           <th class="num">Statut</th>
           <th class="num">Entrée</th>
           <th class="num">Sortie</th>
+          <th class="num" title="Part du contexte du modèle occupée par la requête et sa réponse">Contexte</th>
           <th class="num">Attente</th>
           <th class="num">Durée</th>
           <th>Client</th>
@@ -84,6 +87,12 @@ defineExpose({ load });
           <td class="num" :class="{ bad: r.status >= 400 }">{{ r.status }}</td>
           <td class="num">{{ fmtInt(r.prompt_tokens) }}</td>
           <td class="num">{{ fmtInt(r.completion_tokens) }}</td>
+          <td class="num" :class="{ high: (share(r) ?? 0) >= CTX_WARN }">
+            {{ pct(share(r)) }}
+            <span v-if="r.trimmed" class="small high" :title="`${r.trimmed} ancien(s) résultat(s) d'outils raccourci(s) par LLMix`"
+              >raccourcie</span
+            >
+          </td>
           <td class="num small">{{ r.wait_ms ? secs(r.wait_ms) : "—" }}</td>
           <td class="num small">{{ secs(r.duration_ms) }}</td>
           <td class="small muted">{{ r.client }}</td>
@@ -94,7 +103,7 @@ defineExpose({ load });
           <td colspan="4" class="muted small">{{ rows.length }} requêtes affichées</td>
           <td class="num">{{ fmtInt(totals.p) }}</td>
           <td class="num">{{ fmtInt(totals.c) }}</td>
-          <td colspan="3"></td>
+          <td colspan="4"></td>
         </tr>
       </tfoot>
     </table>
@@ -116,6 +125,7 @@ tfoot td { border-bottom: none; font-weight: 600; }
 .num { text-align: right; }
 .small { font-size: 0.8rem; }
 .bad { color: var(--danger); }
+.high { color: var(--warn); }
 .more { margin-top: 10px; }
 .error { color: var(--danger); }
 .muted { color: var(--muted); }
