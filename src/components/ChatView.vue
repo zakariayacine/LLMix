@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { chat, reset, retry, send, stop, type Turn } from "../lib/chat";
-import { serverState, tps } from "../lib/server";
+import { server, serverState, tps } from "../lib/server";
 
 const list = ref<HTMLElement | null>(null);
 const input = ref<HTMLTextAreaElement | null>(null);
@@ -9,9 +9,14 @@ const copied = ref(-1);
 let follow = true;
 
 const last = computed(() => chat.turns[chat.turns.length - 1]);
+// The model answers one request at a time: was it already taken when we sent ours?
+const behind = ref(false);
+watch(() => chat.busy, (busy) => (behind.value = busy && !!server.gateway?.active));
 const waiting = computed(() => {
   if (!chat.busy || last.value?.content || last.value?.reasoning) return "";
-  return serverState.value === "running" ? "Lecture du message…" : "Chargement du modèle…";
+  if (serverState.value !== "running") return "Chargement du modèle…";
+  if (behind.value && server.gateway?.queued) return "En attente : une autre application utilise le modèle…";
+  return "Lecture du message…";
 });
 
 /** Text and ``` code blocks, in order. Rendered as plain text, never as HTML. */

@@ -6,9 +6,11 @@
 
 mod job;
 pub mod logs;
+pub mod watchdog;
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +25,8 @@ use logs::{LogBuffer, LogLine, Speed};
 const START_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const HEALTH_INTERVAL: Duration = Duration::from_millis(400);
 const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// A process frozen in the GPU driver can take long to die.
+const FROZEN_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -107,6 +111,10 @@ pub struct ServerManager {
     speed: Mutex<Speed>,
     emit: Box<dyn Fn(Event) + Send + Sync>,
     job: Option<Job>,
+    /// Frozen engine being replaced: requests wait for the new one.
+    recovering: AtomicBool,
+    /// What the watchdog did, shown until the user stops the model.
+    incident: Mutex<Option<String>>,
 }
 
 fn now_ms() -> u64 {
@@ -217,6 +225,8 @@ impl ServerManager {
             speed: Mutex::new(Speed::default()),
             emit: Box::new(emit),
             job: Job::new().ok(),
+            recovering: AtomicBool::new(false),
+            incident: Mutex::new(None),
         })
     }
 
@@ -234,7 +244,7 @@ impl ServerManager {
             speed: *self.speed.lock().unwrap(),
             command_line: i.command_line.clone(),
             ctx: i.ctx,
-            warning: i.warning.clone(),
+            warning: i.warning.clone().or_else(|| self.incident.lock().unwrap().clone()),
         }
     }
 
@@ -245,6 +255,7 @@ impl ServerManager {
         match (i.state, i.port) {
             (State::Running, Some(port)) => Upstream::Ready { port, model: model(), ctx: i.ctx },
             (State::Starting, _) => Upstream::Loading { model: model() },
+            _ if self.recovering.load(Ordering::SeqCst) => Upstream::Loading { model: model() },
             _ => Upstream::Down,
         }
     }
@@ -334,6 +345,7 @@ impl ServerManager {
             warning: None,
             auto_ctx_max: launch.auto_ctx_max,
         };
+        self.recovering.store(false, Ordering::SeqCst);
         drop(inner);
 
         self.logs.lock().unwrap().clear();
@@ -452,9 +464,65 @@ impl ServerManager {
 
     /// Stop llama-server (TerminateProcess) and wait for it to exit.
     pub async fn stop_async(&self) {
+        // Asked for by the user or by LLMix: a recovery under way must not restart the model.
+        self.recovering.store(false, Ordering::SeqCst);
+        *self.incident.lock().unwrap() = None;
+        self.halt(None).await;
+    }
+
+    /// The current run while it is serving (see [watchdog]).
+    pub fn running(&self) -> Option<(u64, u16)> {
+        let i = self.inner.lock().unwrap();
+        if i.state == State::Running { i.port.map(|p| (i.generation, p)) } else { None }
+    }
+
+    /// Stop the frozen run `generation`. True when the caller must start the model again;
+    /// until then, requests wait as if it were loading.
+    pub async fn stop_frozen(&self, generation: u64) -> bool {
+        if self.running().is_none_or(|(g, _)| g != generation) {
+            return false;
+        }
+        self.recovering.store(true, Ordering::SeqCst);
+        self.halt(Some(generation)).await;
+        let t0 = Instant::now();
+        while self.status().state == State::Stopping && t0.elapsed() < FROZEN_STOP_TIMEOUT {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        match self.status().state {
+            State::Stopped => self.recovering.load(Ordering::SeqCst),
+            State::Stopping => {
+                self.fail("Le moteur figé ne s'arrête pas : redémarrez le PC.");
+                false
+            }
+            _ => {
+                self.recovering.store(false, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+
+    /// Give up a recovery, with the reason shown to the user.
+    pub fn fail(&self, reason: &str) {
+        self.recovering.store(false, Ordering::SeqCst);
+        self.note(reason);
+        {
+            let mut i = self.inner.lock().unwrap();
+            i.state = State::Crashed;
+            i.error = Some(reason.to_string());
+        }
+        self.emit_status();
+    }
+
+    pub fn set_incident(&self, text: String) {
+        *self.incident.lock().unwrap() = Some(text);
+        self.emit_status();
+    }
+
+    /// Terminate the process (only if it is run `only`, when given) and wait for its exit.
+    async fn halt(&self, only: Option<u64>) {
         let kill = {
             let mut i = self.inner.lock().unwrap();
-            if !matches!(i.state, State::Starting | State::Running) {
+            if !matches!(i.state, State::Starting | State::Running) || only.is_some_and(|g| g != i.generation) {
                 return;
             }
             i.state = State::Stopping;
@@ -530,6 +598,41 @@ mod tests {
         assert_eq!(low_context_warning(Some(4096), Some(1_048_576), Some(700)), None, "GPU simply too small");
         assert_eq!(low_context_warning(Some(8192), Some(8192), Some(6649)), None, "model's own maximum");
         assert_eq!(low_context_warning(Some(4096), None, Some(6649)), None, "chosen in a profile");
+    }
+
+    #[tokio::test]
+    async fn requests_wait_during_a_recovery_and_a_user_stop_cancels_it() {
+        let m = ServerManager::new(|_| {});
+        let run = |state| {
+            let mut i = m.inner.lock().unwrap();
+            i.generation = 4;
+            i.state = state;
+            i.port = Some(1);
+        };
+        run(State::Running);
+        assert!(!m.stop_frozen(3).await, "an older run");
+        assert_eq!(m.status().state, State::Running);
+
+        // No process here: play the part of its monitor.
+        let exit = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(matches!(m.upstream(), Upstream::Loading { .. }));
+            run(State::Stopped);
+        };
+        let (again, ()) = tokio::join!(m.stop_frozen(4), exit);
+        assert!(again);
+        assert!(matches!(m.upstream(), Upstream::Loading { .. }), "held until the new start");
+        m.stop_async().await;
+        assert_eq!(m.upstream(), Upstream::Down);
+
+        run(State::Running);
+        let user_stop = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            m.stop_async().await;
+            run(State::Stopped);
+        };
+        let (again, ()) = tokio::join!(m.stop_frozen(4), user_stop);
+        assert!(!again, "the user stopped the model meanwhile");
     }
 
     #[test]

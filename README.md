@@ -115,6 +115,14 @@ une requête dépasse le contexte, LLMix raccourcit les plus anciens résultats 
 renvoyer une erreur. Les instructions, les messages de l'utilisateur et du modèle et les 6 derniers messages ne sont
 jamais modifiés. La réponse porte alors l'en-tête `x-llmix-trimmed`.
 
+### Moteur figé
+
+Si le moteur ne fait plus aucun progrès pendant 5 minutes sur une requête (pilote graphique bloqué, par
+exemple), LLMix le redémarre et renvoie une erreur 503 au client, ou un dernier événement `error` si la réponse
+avait commencé. Une longue lecture qui avance n'est jamais coupée. Au-delà de 3 redémarrages en une heure, LLMix
+s'arrête et l'indique sur l'*Accueil*. Le journal du moteur figé est gardé dans
+`%LOCALAPPDATA%\com.llmix.app\last-freeze.log`.
+
 ### curl
 
 ```bash

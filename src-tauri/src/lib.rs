@@ -79,6 +79,8 @@ pub fn run() {
             app.manage(commands::chat::ChatState::default());
             app.manage(crate::bench::BenchManager::new());
             app.manage(crate::hub::download::Downloads::new());
+            // Needs the gateway and benchmark states managed above.
+            sup.spawn_watchdog();
             desktop::setup_tray(app.handle())?;
 
             // Started by Windows at login: stay in the tray.

@@ -179,6 +179,9 @@ fn unavailable(up: &Upstream) -> Option<Response> {
     }
 }
 
+/// The engine froze during the request and LLMix is replacing it (see the watchdog).
+const FROZEN: &str = "The model engine stopped responding: LLMix is restarting it. Retry shortly.";
+
 /// Token counts from a response object: `usage` (OpenAI) or llama.cpp `timings`
 /// (streamed chat completions only carry the latter).
 fn extract_usage(v: &Value) -> Option<(u64, u64)> {
@@ -346,6 +349,9 @@ pub async fn serve(st: &AppState, key: Option<AuthKey>, client: String, path: &s
     let upstream = loop {
         let r = match st.http.post(&url).json(&req).send().await {
             Ok(r) => r,
+            Err(_) if matches!(st.upstream.upstream(), Upstream::Loading { .. }) => {
+                fail!(with_retry_after(error(StatusCode::SERVICE_UNAVAILABLE, "server_error", FROZEN), 15))
+            }
             Err(e) => fail!(error(StatusCode::BAD_GATEWAY, "server_error", format!("llama-server unreachable: {e}"))),
         };
         if !st.trim_overflow || r.status() != reqwest::StatusCode::BAD_REQUEST {
@@ -380,12 +386,28 @@ pub async fn serve(st: &AppState, key: Option<AuthKey>, client: String, path: &s
     // The slot and tracker live as long as the body stream: released (and usage logged)
     // when the response ends or the client disconnects. Dropping the upstream stream
     // also makes llama-server cancel the generation.
+    let source = Arc::clone(&st.upstream);
     let stream = upstream.bytes_stream().map(move |chunk| {
         let _ = &slot;
-        if let Ok(c) = &chunk {
-            t.observe(c);
+        match chunk {
+            Ok(c) => {
+                t.observe(&c);
+                Ok(c)
+            }
+            Err(e) => {
+                t.rec.status = StatusCode::BAD_GATEWAY.as_u16();
+                if !is_sse {
+                    return Err(e);
+                }
+                // The status line is already sent: report the failure as a last event.
+                let message = match source.upstream() {
+                    Upstream::Loading { .. } => FROZEN.to_string(),
+                    _ => format!("The model stopped during the answer: {e}"),
+                };
+                let event = json!({ "error": { "message": message, "type": "server_error", "code": "502" } });
+                Ok(Bytes::from(format!("\n\ndata: {event}\n\n")))
+            }
         }
-        chunk
     });
 
     let mut resp = Response::new(Body::from_stream(stream));
@@ -627,6 +649,35 @@ mod tests {
             assert_eq!((row.status, row.trimmed > 0, row.ctx), (status, status == 200, Some(10_000)));
             assert_eq!(st.keys.last_context(), (status == 200).then_some((33, 10_000)));
             assert_eq!(st.queue.active(), 0);
+        }
+    }
+
+    /// The engine is killed while it answers: before the headers, then in mid-stream.
+    #[tokio::test]
+    async fn frozen_engine_gives_a_clear_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for head in [
+            "",
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n8\r\ndata: 1\n\r\n",
+        ] {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            let g = gateway(Upstream::Ready { port, model: "m".into(), ctx: Some(1000) }, 8, key("k"), false).await;
+            let fake = Arc::clone(&g.fake);
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let _ = s.read(&mut [0; 4096]).await;
+                s.write_all(head.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                *fake.0.lock().unwrap() = Upstream::Loading { model: "m".into() };
+            });
+            let r = g.post("/v1/chat/completions", json!({ "stream": true })).send().await.unwrap();
+            assert_eq!(r.status(), if head.is_empty() { 503 } else { 200 });
+            assert_eq!(r.headers().contains_key("retry-after"), head.is_empty());
+            let text = r.text().await.expect("ends cleanly");
+            assert!(text.contains("LLMix is restarting it"), "{text}");
+            let status = wait_usage(&g.keys, 1).await[0].record.status;
+            assert_eq!(status, if head.is_empty() { 503 } else { 502 });
         }
     }
 
