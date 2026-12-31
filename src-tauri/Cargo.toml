@@ -1,6 +1,6 @@
 [package]
 name = "llmix"
-version = "0.1.3"
+version = "0.1.4"
 description = "LLMix - local LLM launcher and OpenAI-compatible API gateway"
 authors = ["zakariayacine"]
 edition = "2024"
